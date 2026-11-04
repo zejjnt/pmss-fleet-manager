@@ -42,6 +42,9 @@ const S = {
   logOpen: new Set(), // directories whose "older / rotated" group the user expanded on the logs tab
   add: { mode: 'add', step: 1, form: null, errors: {}, detect: null, busy: false, editId: null },
   settingsDraft: null, settingsTouched: {},
+  transfers: null, // box-to-box copies from /api/transfers, loaded on a box's transfers tab
+  xferDraft: null, // the "copy to another box" form of the open box (see blankXferDraft)
+  xferFocus: null, // a transfer just started: its card is scrolled to and highlighted once
   torSort: loadTorSort(), // column sort per torrent table ('qbt', 'rtorrent', 'all'): { key, dir } or null for the default order
 };
 // The torrent tables' sort is a per-browser convenience: kept in
@@ -171,6 +174,7 @@ function route() {
     if (S.detail && S.detail.id !== S.selId) S.detail = null; // never show one box's page under another's URL
     void loadDetail(S.selId);
     if (S.tab === 'logs') rescanLogsIfStale(); // a direct or reloaded #/box/<id>/logs never passes the tab click
+    if (S.tab === 'transfers') void loadTransfers();
   } else if (S.view === 'edit') {
     S.selId = Number(parts[1]) || null;
     void startEdit(S.selId);
@@ -275,6 +279,27 @@ const SECRET_SETTINGS = new Set(['pm_api_key', 'pmdb_upload_key']);
 function settingsDraftOf(settings) {
   return { ...settings, pm_api_key: '', clear_pm_api_key: false, pmdb_upload_key: '', clear_pmdb_upload_key: false };
 }
+let xferSeq = 0;
+async function loadTransfers() {
+  const seq = ++xferSeq;
+  try {
+    const d = await api('GET', BASE + '/api/transfers');
+    if (seq !== xferSeq) return;
+    S.transfers = d.transfers || [];
+    render();
+    focusTransfer();
+  } catch (e) { if (seq === xferSeq) toast(`transfers: ${e.message}`, 'bad'); }
+}
+// After a start, bring that transfer's progress card into view, once.
+function focusTransfer() {
+  const id = S.xferFocus;
+  const el = id && document.getElementById(`xfer-${id}`);
+  if (!el) return;
+  S.xferFocus = null;
+  el.classList.add('focus');
+  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  setTimeout(() => el.classList.remove('focus'), 4000);
+}
 async function loadPMDB() {
   const seq = ++pmdbSeq;
   let next;
@@ -321,7 +346,8 @@ function connectEvents() {
     while (S.live && gen === resyncGen) { // one attempt at a time, by design: each retry waits for the last
       if (await loadState()) {
         if (gen !== resyncGen) return;
-        if (S.view === 'box' && S.selId) void loadDetail(S.selId); else if (S.view === 'alerts') void loadAlerts(); else if (S.view === 'torrents') void loadTorrents();
+        const loads = { detail: () => loadDetail(S.selId), transfers: loadTransfers, alerts: loadAlerts, torrents: loadTorrents };
+        for (const k of pfmView.resyncLoads(S.view, S.tab, S.selId)) void loads[k]();
         render();
         return;
       }
@@ -383,6 +409,9 @@ function connectEvents() {
     pfmRevisions.acceptAlerts(S, e.alerts_unacked, e.alerts_rev || 0);
     if (S.view === 'settings') void loadPMDB();
   });
+  es.addEventListener('transfers', () => {
+    if (S.view === 'box' && S.tab === 'transfers') void loadTransfers();
+  });
   es.addEventListener('alerts', (ev) => {
     const e = JSON.parse(ev.data);
     pfmRevisions.acceptAlerts(S, e.alerts_unacked, e.alerts_rev || 0);
@@ -432,7 +461,7 @@ function renderSide() {
       <div><span>storage</span><b>${fmtBytes(t.disk_quota || 0, 1)}</b></div>
       <div><span>last poll</span><b>${fmtAgo(t.last_poll)}</b></div>
       <div class="conn ${S.live ? 'live' : ''}"><span class="dot"></span>${S.live ? 'live updates' : 'reconnecting…'}</div>
-      ${S.monitorOnly ? '<div class="muted" title="started with -monitor-only: torrent, client, discovery and container actions are refused; monitoring runs as usual">monitor-only</div>' : ''}
+      ${S.monitorOnly ? '<div class="muted" title="started with -monitor-only: torrent, client, discovery, container and transfer actions are refused; monitoring runs as usual">monitor-only</div>' : ''}
     </div>`;
 }
 
@@ -585,7 +614,7 @@ function viewBox() {
   const tabs = [['overview', 'overview'], ['traffic', 'traffic']];
   if (pfmView.torrentsTab(b)) tabs.push(['torrents', 'torrents']); // the stopped-on-purpose note and a removal notice live there too
   if (b.docker.enabled || b.docker.socket_up) tabs.push(['containers', 'containers']);
-  tabs.push(['services', 'services'], ['logs', 'logs'], ['storage', 'storage'], ['host', 'host']);
+  tabs.push(['services', 'services'], ['logs', 'logs'], ['storage', 'storage'], ['transfers', 'transfers'], ['host', 'host']);
   if (!tabs.some(([k]) => k === S.tab)) S.tab = 'overview';
   const renewDays = daysUntil(renewalOf(b));
   let body = '';
@@ -596,6 +625,7 @@ function viewBox() {
     case 'services': body = tabServices(b); break;
     case 'logs': body = tabLogs(b); break;
     case 'storage': body = tabStorage(b); break;
+    case 'transfers': body = tabTransfers(b); break;
     case 'host': body = tabHost(b); break;
     default: body = tabOverview(b, renewDays);
   }
@@ -1332,6 +1362,181 @@ function tabStorage(b) {
 // One row of the access panel: a per-user link on the box's own web server.
 // Every tenant path hangs off https://<host>/user-<name>/, so only the tail
 // differs ('' for the panel, 'data/', 'qbittorrent').
+/* ----- transfers: box-to-box copies (rsync from this box straight to another) ----- */
+function tabTransfers(b) {
+  const mine = (S.transfers || []).filter((v) => v.src_box === b.id || v.dst_box === b.id);
+  const list = S.transfers === null ? '<div class="muted">loading…</div>'
+    : mine.length ? mine.map((v) => transferCard(v)).join('') : '<div class="empty">no copies from or to this box</div>';
+  return `${S.monitorOnly ? '' : transferForm(b)}<div style="display:grid;gap:12px;margin-top:16px">${list}</div>`;
+}
+// The copy form's state: per source box, reset when another box's page
+// opens. dst_rev is the destination record the operator chose; picker is
+// the open folder list, confirm the reviewed copy waiting for its start.
+function blankXferDraft(boxId) {
+  return { box: boxId, src: '', dst_box: '', dst_rev: 0, dst_parent: '', dst_name: '', busy: false, picker: null, confirm: null, err: '' };
+}
+function transferForm(b) {
+  if (S.xferDraft?.box !== b.id) S.xferDraft = blankXferDraft(b.id);
+  const d = S.xferDraft, others = S.boxes.filter((x) => x.id !== b.id && x.status !== 'disabled');
+  const dst = others.find((x) => String(x.id) === String(d.dst_box));
+  const free = dst?.disk?.ok && dst.disk.quota_bytes ? Math.max(0, dst.disk.quota_bytes - dst.disk.used_bytes) : null;
+  const ready = b.ready ? '' : 'disabled title="waiting for the first poll of this box"';
+  if (d.confirm) return transferConfirmPanel(b, d);
+  return `<div class="panel"><div class="tile-label">copy a folder to another box</div>
+    <div class="muted" style="margin:6px 0 12px">The data goes straight from ${esc(b.name)} to the other box with rsync over SSH, never through this dashboard. Each copy uses its own key, allowed on the destination only to write into the new folder and only for 30 minutes from setup; it is removed when the copy ends. Symlinks and special files are skipped. Stop anything still writing to the source (a downloading torrent) first: files that change during the copy may arrive inconsistent.</div>
+    <div style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
+      <label class="f">folder to copy, on ${esc(b.name)} <span class="muted">(relative to home, or absolute)</span>
+        <span style="display:flex;gap:6px"><input data-xf="src" value="${esc(d.src)}" placeholder="downloads/finished" spellcheck="false"><button type="button" class="small" ${boxRef(b)} data-act="xfer:browse" data-side="src" ${ready}>browse</button></span></label>
+      <label class="f">destination box<select data-xf="dst_box"><option value="">choose…</option>${others.map((x) => `<option value="${x.id}" ${String(x.id) === String(d.dst_box) ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
+        ${free !== null ? `<span class="hint">about ${esc(fmtBytes(free))} free in its quota (last poll; a copy that does not fit fails with “out of space”)</span>` : ''}</label>
+      <label class="f">in this existing folder there <span class="muted">(blank: its home)</span>
+        <span style="display:flex;gap:6px"><input data-xf="dst_parent" value="${esc(d.dst_parent)}" placeholder="~" spellcheck="false"><button type="button" class="small" data-act="xfer:browse" data-side="dst" ${dst?.ready ? '' : 'disabled title="choose a destination box first"'}>browse</button></span></label>
+      <label class="f">new folder name <span class="muted">(must not exist yet)</span><input data-xf="dst_name" value="${esc(d.dst_name)}" placeholder="from-${esc(b.name.split(' ')[0])}" spellcheck="false"></label>
+    </div>
+    ${d.picker ? folderPicker(d.picker) : ''}
+    ${d.err ? `<div class="meta"><span class="bad">${esc(d.err)}</span></div>` : ''}
+    <div class="actions" style="margin-top:12px"><button ${boxRef(b)} data-act="xfer:review" ${d.busy ? 'disabled' : ready}>${d.busy ? 'checking…' : 'review copy'}</button></div>
+  </div>`;
+}
+// One folder at a time: its subfolders (bounded by the server), up, and
+// the choice. The source picks the folder to copy; the destination picks
+// the existing parent of the new folder.
+function folderPicker(P) {
+  const L = P.listing, src = P.side === 'src';
+  const head = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <span><span class="muted">${esc(P.boxName)}:</span> <b>${esc(L ? homeLabelOf(L) : '…')}</b></span>
+      <span class="actions">${L && pfmView.parentRel(L.rel) !== null ? `<button type="button" class="small ghost" data-act="xfer:open" data-rel="${esc(pfmView.parentRel(L.rel))}">↑ up</button>` : ''}
+        ${L ? `<button type="button" class="small" data-act="xfer:pick" data-rel="${esc(L.rel)}" ${src && !L.rel ? 'disabled title="choose a folder inside the home, not the whole home"' : ''}>${src ? 'copy this folder' : 'put the new folder here'}</button>` : ''}
+        <button type="button" class="small ghost" data-act="xfer:close">close</button></span></div>`;
+  let body;
+  if (P.busy) body = '<div class="muted">reading…</div>';
+  else if (P.err) body = `<div class="bad">${esc(P.err)}</div>`;
+  else {
+    body = !L.dirs.length ? '<div class="muted">no subfolders shown</div>'
+      : `<div class="picker">${L.dirs.map((n) => `<div class="prow"><button type="button" class="link" data-act="xfer:open" data-rel="${esc(pfmView.joinPath(L.rel, n))}">${esc(n)}/</button>${src ? `<button type="button" class="small ghost" data-act="xfer:pick" data-rel="${esc(pfmView.joinPath(L.rel, n))}">copy this</button>` : ''}</div>`).join('')}</div>`;
+    if (L.truncated) body += `<div class="hint">showing ${L.dirs.length} of the first 1000 folders; type a path above to reach others</div>`;
+    if (L.skipped) body += `<div class="hint">${L.skipped} folders with names a path cannot carry are not shown</div>`;
+  }
+  return `<div class="panel" style="margin-top:12px;background:var(--bg)">${head}<div style="margin-top:8px">${body}</div></div>`;
+}
+function homeLabelOf(L) { return `${pfmView.homeLabel(L.rel)}  (${L.path})`; }
+function transferConfirmPanel(b, d) {
+  const c = d.confirm;
+  return `<div class="panel"><div class="tile-label">confirm the copy</div>
+    <div style="display:grid;gap:6px;margin:10px 0">${c.lines.map((l, i) => `<div class="${i === 2 ? 'ok' : ''}">${esc(l)}</div>`).join('')}</div>
+    ${c.exists ? `<div class="meta"><span class="bad">${esc(c.name)} already exists in that folder: the copy will be refused. Go back and choose another name.</span></div>` : ''}
+    <div class="muted">Symlinks and special files are skipped. Progress shows below once it starts; cancel keeps what arrived complete.</div>
+    <div class="actions" style="margin-top:12px">
+      <button data-act="xfer:start" ${d.busy || c.exists ? 'disabled' : ''}>${d.busy ? 'setting up…' : 'start copy'}</button>
+      <button class="ghost" data-act="xfer:back" ${d.busy ? 'disabled' : ''}>back</button>
+    </div>
+  </div>`;
+}
+// listDirs reads one folder of box (id, rev): the listing is refused (409)
+// if the box record is no longer the revision the form holds.
+async function listDirs(id, rev, path) {
+  return api('POST', `${BASE}/api/boxes/${encodeURIComponent(id)}/transfers/dirs?rev=${encodeURIComponent(rev)}`, { path });
+}
+async function pickerOpen(rel) {
+  const d = S.xferDraft, P = d?.picker;
+  if (!P) return;
+  const seq = P.seq = (P.seq || 0) + 1; // only the newest read may land
+  P.busy = true; P.err = ''; render();
+  try {
+    const L = await listDirs(P.box, P.rev, rel);
+    if (d.picker !== P || P.seq !== seq) return; // closed, replaced or overtaken meanwhile
+    P.listing = L;
+  } catch (e) {
+    if (d.picker !== P || P.seq !== seq) return;
+    P.err = e.message;
+  }
+  P.busy = false; render();
+}
+function transferCard(v) {
+  const st = pfmView.transferState(v), p = v.progress, src = boxById(v.src_box);
+  const name = (n, id) => esc(n || `box ${id} (removed)`);
+  const prog = v.phase === 'running' && p ? `${esc(fmtBytes(p.bytes))} · ${esc(p.rate)} · ${esc(p.time)} left · ~${p.pct}% (rsync's estimate)${p.total ? ` · ${p.total - p.to_check}/${p.total} checked` : ''}` : '';
+  const btn = [];
+  if (!S.monitorOnly && src && !v.source_lost && (v.phase === 'running' || v.phase === 'unconfirmed')) btn.push(`<button class="small danger" ${boxRef(src)} data-act="xfer:cancel" data-id="${v.id}" data-confirm="Stop this copy? Files that arrived complete stay on the destination; the one in flight is discarded.">cancel</button>`);
+  if (!S.monitorOnly && src && st.over && v.cleanup?.length) btn.push(`<button class="small" ${boxRef(src)} data-act="xfer:cleanup" data-id="${v.id}">retry cleanup</button>`);
+  if (v.source_lost && v.phase !== 'preparing') btn.push(`<button class="small ghost" data-act="xfer:dismiss" data-id="${v.id}" data-force="1" data-confirm="The source box is gone or points elsewhere, so this copy can no longer be checked, stopped or cleaned up from here. It may still be running. Forget it anyway? Its job directory on the source and its key line on the destination would have to be removed by hand.">forget</button>`);
+  if (st.over) btn.push(`<button class="small ghost" data-act="xfer:dismiss" data-id="${v.id}" ${v.cleanup?.length ? `data-force="1" data-confirm="Cleanup is still owed: ${esc(v.cleanup.join('; '))}. Forget this copy anyway? Those items would have to be removed by hand."` : ''}>dismiss</button>`);
+  return `<div class="panel xfer" id="xfer-${Number(v.id)}">
+    <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:baseline">
+      <div><span class="${st.kind}">${esc(st.label)}</span> <span class="muted">${name(v.src_name, v.src_box)}:</span>${esc(v.src_path)} <span class="muted">→ ${name(v.dst_name, v.dst_box)}:</span>${esc(v.dst_path)}</div>
+      <div class="actions">${btn.join('')}</div>
+    </div>
+    ${st.over ? '' : `<div class="meter thick" style="margin:10px 0 6px"><i style="width:${pfmView.transferMeter(v)}%"></i></div>`}
+    ${prog ? `<div class="meta"><span>${prog}</span></div>` : ''}
+    ${v.result ? `<div class="meta"><span class="${st.kind}">${esc(v.result)}</span></div>` : ''}
+    ${v.phase === 'unconfirmed' ? '<div class="meta"><span class="warn">the launch did not confirm; the next status read shows whether the copy started (it is never started twice)</span></div>' : ''}
+    ${v.cleanup?.length ? `<div class="meta"><span class="warn">${esc(pfmView.transferCleanupLabel(v))}${esc(v.cleanup.join('; '))}</span></div>` : ''}
+    ${v.blocked ? `<div class="meta"><span class="bad">${esc(v.blocked)}</span></div>` : ''}
+    ${v.status_error && !st.over ? `<div class="meta"><span class="warn">${v.last_seen && !String(v.last_seen).startsWith('0001') ? 'last seen ' + esc(fmtAgo(v.last_seen)) + ' — ' : ''}${esc(v.status_error)}</span></div>` : ''}
+    ${v.skipped && !st.over ? `<div class="meta"><span class="muted">${v.skipped} symlinks or special files skipped so far</span></div>` : ''}
+    ${v.errors && !st.over ? `<pre class="logview" style="max-height:160px;margin-top:8px">${esc(v.errors)}</pre>` : ''}
+    <div class="meta"><span class="muted">started ${esc(fmtAgo(v.created_at))}</span>${v.finished_at && !String(v.finished_at).startsWith('0001') ? `<span class="muted">ended ${esc(fmtAgo(v.finished_at))}</span>` : ''}</div>
+  </div>`;
+}
+async function transferAction(a, act) {
+  const d = S.xferDraft;
+  if (a === 'xfer:browse') {
+    const side = act.dataset.side, b = boxById(side === 'src' ? d.box : Number(d.dst_box));
+    if (!b) return;
+    d.picker = { side, box: b.id, boxName: b.name, rev: side === 'src' ? Number(act.dataset.rev) : d.dst_rev, listing: null, busy: false, err: '' };
+    await pickerOpen(side === 'src' ? d.src : d.dst_parent);
+    return;
+  }
+  if (a === 'xfer:open') { await pickerOpen(act.dataset.rel); return; }
+  if (a === 'xfer:close') { d.picker = null; render(); return; }
+  if (a === 'xfer:pick') {
+    if (d.picker?.side === 'src') d.src = act.dataset.rel; else d.dst_parent = act.dataset.rel;
+    d.picker = null; d.err = ''; render(); return;
+  }
+  if (a === 'xfer:back') { d.confirm = null; render(); return; }
+  if (a === 'xfer:review') {
+    // Resolve both folders on their boxes (the revisions the form holds)
+    // so the confirmation shows the exact paths the copy will use.
+    // Paths as picked or typed, never trimmed: a folder whose name starts
+    // or ends with a space is a different folder without it.
+    const src = boxById(d.box), dst = boxById(Number(d.dst_box)), name = d.dst_name;
+    d.err = !d.src.trim() ? 'choose the folder to copy' : !dst ? 'choose the destination box' : pfmView.newFolderError(name);
+    if (d.err) { render(); return; }
+    d.busy = true; d.picker = null; render();
+    try {
+      const [sl, dl] = await Promise.all([listDirs(src.id, Number(act.dataset.rev), d.src), listDirs(dst.id, d.dst_rev, d.dst_parent)]);
+      if (S.xferDraft !== d) return;
+      if (!sl.rel) throw new Error('choose a folder inside the home, not the whole home');
+      d.confirm = pfmView.transferConfirmation(src, sl, dst, dl, name);
+    } catch (e) { d.err = e.message; }
+    finally { d.busy = false; render(); }
+    return;
+  }
+  if (a === 'xfer:start') {
+    const c = d?.confirm;
+    if (!c || d.busy) return;
+    d.busy = true; render();
+    try {
+      const v = await api('POST', boxURL({ box: c.srcBox, rev: c.srcRev }, 'transfers'), pfmView.transferRequest(c));
+      const [msg, kind] = pfmView.startToast(v);
+      toast(msg, kind);
+      S.xferFocus = v?.id || null;
+      S.xferDraft = pfmView.draftAfterStart(S.xferDraft, d, blankXferDraft(d.box));
+    } catch (e) {
+      d.busy = false; d.confirm = null; d.err = e.message; // on the draft that started, wherever it is now
+      if (S.xferDraft === d) render(); else toast(`copy not started: ${e.message}`, 'bad');
+      return;
+    }
+    void loadTransfers();
+    return;
+  }
+  act.disabled = true;
+  const id = encodeURIComponent(act.dataset.id);
+  if (a === 'xfer:cancel') { await api('POST', boxURL(act.dataset, `transfers/${id}/cancel`)); toast('cancel requested; the card shows when it stops', 'ok'); }
+  else if (a === 'xfer:cleanup') { await api('POST', boxURL(act.dataset, `transfers/${id}/cleanup`)); toast('cleanup done', 'ok'); }
+  else if (a === 'xfer:dismiss') { await api('POST', `${BASE}/api/transfers/${id}/dismiss${act.dataset.force ? '?force=1' : ''}`); }
+  void loadTransfers();
+}
 function userUrl(b, tail) { return `https://${b.hostname || b.host}/user-${b.user}/${tail}`; }
 function userLinkRow(b, label, tail) {
   const u = esc(userUrl(b, tail));
@@ -1711,7 +1916,7 @@ function viewSettings() {
     </div>
     <div class="form-foot" style="justify-content:flex-start"><button class="primary" data-act="settings:save">save settings</button></div>
     <div class="panel"><div class="tile-label">about &amp; licensing</div>
-      <div class="row"><span>version</span><span>${esc(S.version || 'dev')}${S.monitorOnly ? ' · <span class="muted" title="started with -monitor-only: torrent, client, discovery and container actions are refused; monitoring runs as usual">monitor-only</span>' : ''}</span></div>
+      <div class="row"><span>version</span><span>${esc(S.version || 'dev')}${S.monitorOnly ? ' · <span class="muted" title="started with -monitor-only: torrent, client, discovery, container and transfer actions are refused; monitoring runs as usual">monitor-only</span>' : ''}</span></div>
       <div class="hint">pmss-fleet-manager is free software under the GNU Affero General Public License v3 or later. Because you are using it over a network, you are entitled to its source code.</div>
       <div class="row" style="justify-content:flex-start;gap:16px"><a href="${esc(BASE)}/license" target="_blank" rel="noopener">license ↗</a><a href="${esc(BASE)}/third-party-licenses" target="_blank" rel="noopener">third-party notices ↗</a><a href="${esc(S.sourceUrl || BASE + '/source')}" target="_blank" rel="noopener">source code ↗</a></div>
     </div>
@@ -1788,6 +1993,7 @@ document.addEventListener('click', async (e) => {
     S.tab = tab.dataset.tab; S.filter = ''; S.torAdd = null; S.logView = null; S.logOpen = new Set();
     history.replaceState(null, '', `#/box/${S.selId}/${S.tab}`);
     if (S.tab === 'logs') rescanLogsIfStale();
+    if (S.tab === 'transfers') void loadTransfers();
     render();
     return;
   }
@@ -1980,6 +2186,7 @@ async function runAction(a, act) {
   else if (a.startsWith('ctr:')) await containerAction(a, act);
   else if (a === 'app:watch') await appWatchAction(act);
   else if (a.startsWith('log:')) await logAction(a, act);
+  else if (a.startsWith('xfer:')) await transferAction(a, act);
   else if (a === 'ack' || a === 'ack-all' || a === 'alert:dismiss' || a === 'alerts:clear-resolved') await alertsAction(a, act);
   else if (a.startsWith('settings:')) await settingsAction(a);
   else if (a.startsWith('svc:')) await servicesAction(a, act);
@@ -1997,6 +2204,18 @@ document.addEventListener('change', (e) => {
   if (fi && S.torAdd) { S.torAdd.files = [...fi.files]; render(); }
 });
 document.addEventListener('input', (e) => {
+  const xf = e.target.closest('[data-xf]');
+  if (xf && S.xferDraft) {
+    const d = S.xferDraft;
+    d[xf.dataset.xf] = xf.value; d.err = '';
+    if (xf.dataset.xf === 'dst_box') {
+      // The record the operator chose; a folder from another box means nothing here.
+      d.dst_rev = boxById(Number(xf.value))?.box_rev || 0; d.dst_parent = '';
+      if (d.picker?.side === 'dst') d.picker = null;
+      render(); // the free-space hint and the browse button follow the chosen box
+    }
+    return;
+  }
   const ta = e.target.closest('[data-ta]');
   if (ta && S.torAdd) { S.torAdd[ta.dataset.ta] = ta.type === 'checkbox' ? ta.checked : ta.value; return; }
   const f = e.target.closest('[data-f]');

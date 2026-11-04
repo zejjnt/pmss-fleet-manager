@@ -292,5 +292,118 @@ function rtDiscoveryOn(r) {
   return { labels, title: why.length ? `${why.join('; ')} — private trackers usually forbid these` : '' };
 }
 
-globalThis.pfmView = { hostShare, ramHostShare, cpuQuotaMeter, ramLimitMeter, pctFine, clientTotals, torrentControls, rateSourceLabel, clientAvailability, clientActionable, showClient, torrentsTab, addSummary, nextSort, sortTorrents, rtDiscovery, rtDiscoveryState, rtDiscoveryHint, rtDiscoveryToast, rtDiscoveryOn, boxRef, boxPath };
+// transferState: how a box-to-box copy reads in the list. Whether it is
+// over and how it went come from the phase and the runner's exit code
+// (rc), never from rsync's percentage: its last line can say 99% after a
+// complete copy, or 100% before the copy has recorded a result.
+function transferState(v) {
+  const rc = v?.rc || '';
+  switch (v?.phase) {
+    case 'preparing': return { label: 'setting up', kind: '', over: false };
+    case 'running': return { label: v.scanning ? 'scanning' : 'copying', kind: '', over: false };
+    case 'unconfirmed': return { label: 'launch unconfirmed', kind: 'warn', over: false };
+    case 'finished':
+      if (rc === '0') return { label: 'copied', kind: 'ok', over: true };
+      if (rc === '24') return { label: 'copied with warnings', kind: 'warn', over: true };
+      if (rc === 'cancelled') return { label: 'cancelled', kind: 'dim', over: true };
+      return { label: 'failed', kind: 'bad', over: true };
+    case 'interrupted': return { label: 'interrupted', kind: 'bad', over: true };
+    case 'setup_failed': return { label: 'setup failed', kind: 'bad', over: true };
+  }
+  return { label: v?.phase || 'unknown', kind: '', over: false };
+}
+// transferCleanupLabel introduces the cleanup a copy still owes. "Copy
+// completed" only when the exit code says so, not after a cancel or a
+// failure.
+function transferCleanupLabel(v) {
+  const done = v?.phase === 'finished' && (v.rc === '0' || v.rc === '24');
+  return done ? 'copy completed; credential cleanup needed: ' : 'cleanup owed: ';
+}
+// startToast: what the page says once a start answered. Only a launch the
+// source confirmed is "started"; setup may still be going, or the launch
+// answer may have been lost (the card shows how it ends).
+function startToast(v) {
+  if (v?.phase === 'running') return ['copy started', 'ok'];
+  if (v?.phase === 'unconfirmed') return ['launch not confirmed yet; watch the copy\'s card', 'warn'];
+  return ['copy submitted; setup is still going, watch the copy\'s card', 'warn'];
+}
+// transferMeter: the progress bar's width, rsync's own estimate; full only
+// once the exit code says the copy succeeded.
+function transferMeter(v) {
+  if (v?.phase === 'finished' && (v.rc === '0' || v.rc === '24')) return 100;
+  const p = Number(v?.progress?.pct);
+  return Number.isFinite(p) ? Math.max(0, Math.min(p, 99)) : 0;
+}
+
+// The transfer form's paths. Folder paths are relative to the account's
+// home ("" is the home itself), as the picker lists them; absolute ones
+// come back resolved from the box.
+function homeLabel(rel) { return rel ? `~/${rel}` : '~'; }
+function joinPath(parent, name) {
+  let p = String(parent || '');
+  while (p.endsWith('/')) p = p.slice(0, -1);
+  return p ? `${p}/${name}` : String(name);
+}
+function parentRel(rel) {
+  if (!rel) return null; // the home: nothing above it in the picker
+  const i = rel.lastIndexOf('/');
+  return i < 0 ? '' : rel.slice(0, i);
+}
+// newFolderError: why name cannot be the new destination folder ('' when
+// it can). The server checks again; this saves a round trip. The quote,
+// backslash and comma rules are the server's (the path sits inside the
+// destination's authorized_keys command).
+function newFolderError(name) {
+  const n = String(name ?? '');
+  if (!n.trim()) return 'enter a name for the new folder';
+  if (n.trim() !== n) return 'the name must not start or end with a space';
+  if (n === '.' || n === '..') return 'choose a real folder name';
+  if (n.includes('/')) return 'a folder name, not a path (pick the parent folder above)';
+  if (/[\u0000-\u001f\u007f]/.test(n)) return 'the name contains a control character';
+  if (/["'\\,]/.test(n)) return String.raw`the name must not contain " ' \ or ,`;
+  if (n.startsWith('-')) return 'the name must not start with -';
+  if (new globalThis.TextEncoder().encode(n).length > 255) return 'the name is too long';
+  return '';
+}
+// transferRequest: the start-copy body, from a confirmation (see
+// transferConfirmation). Paths are the ones the boxes resolved and the
+// operator confirmed; the revisions are the ones those listings were read
+// under, never the boxes' state at submit time: a box edited since
+// (perhaps to another machine) is refused with 409 instead of being
+// copied from or to (fred on PR 142).
+function transferRequest(c) {
+  return { dst_box: Number(c.dstBox), dst_rev: Number(c.dstRev) || 0, src_path: String(c.srcPath), dst_path: joinPath(c.dstParent, c.name) };
+}
+// draftAfterStart: the form to keep once a start answers. Only the draft
+// that started is reset; one the operator opened meanwhile (another box's
+// page, a new copy) is theirs and stays (fred on PR 143).
+function draftAfterStart(current, started, blank) {
+  return current === started ? blank : current;
+}
+// transferConfirmation: what the confirmation step shows, from the two
+// resolved listings (source folder, destination parent) and the name.
+function transferConfirmation(srcBox, srcList, dstBox, dstList, name) {
+  const dstPath = joinPath(dstList.path, name);
+  return {
+    srcBox: srcBox.id, srcRev: srcList.box_rev, srcPath: srcList.path,
+    dstBox: dstBox.id, dstRev: dstList.box_rev, dstParent: dstList.path, name,
+    exists: (dstList.dirs || []).includes(name),
+    lines: [
+      `from ${srcBox.name}: ${srcList.path}/ (its contents)`,
+      `to ${dstBox.name}: ${dstPath}/ (a new folder, created for this copy)`,
+      `The source stays untouched: nothing in ${srcList.path} on ${srcBox.name} is moved, changed or deleted.`,
+    ],
+  };
+}
+// resyncLoads: what a reconnect reloads besides the box states. Events
+// missed while the stream was down are not repeated, and a finished copy
+// is no longer polled, so its card would stay stale (fred on PR 142).
+function resyncLoads(view, tab, selId) {
+  if (view === 'box' && selId) return tab === 'transfers' ? ['detail', 'transfers'] : ['detail'];
+  if (view === 'alerts') return ['alerts'];
+  if (view === 'torrents') return ['torrents'];
+  return [];
+}
+
+globalThis.pfmView = { hostShare, ramHostShare, cpuQuotaMeter, ramLimitMeter, pctFine, clientTotals, torrentControls, rateSourceLabel, clientAvailability, clientActionable, showClient, torrentsTab, addSummary, nextSort, sortTorrents, rtDiscovery, rtDiscoveryState, rtDiscoveryHint, rtDiscoveryToast, rtDiscoveryOn, boxRef, boxPath, transferState, transferCleanupLabel, startToast, transferMeter, transferRequest, resyncLoads, homeLabel, joinPath, parentRel, newFolderError, transferConfirmation, draftAfterStart };
 })();

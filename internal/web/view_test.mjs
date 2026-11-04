@@ -249,3 +249,92 @@ test('a box control sends the revision it was drawn from, not a later one (fred 
   assert.equal(V.boxPath({}, 'qbt/stop'), '/api/boxes//qbt/stop?rev=');
   assert.equal(V.boxRef({ id: '<x>', box_rev: '"' }), 'data-box="0" data-rev="0"', 'numbers only in the markup');
 });
+
+test('a transfer is over, and succeeded, by its exit code alone', () => {
+  const done99 = { phase: 'finished', rc: '0', progress: { pct: 99 } };
+  assert.deepEqual(V.transferState(done99), { label: 'copied', kind: 'ok', over: true });
+  assert.equal(V.transferMeter(done99), 100, 'a complete copy shows full although rsync said 99%');
+  const at100 = { phase: 'running', rc: '', progress: { pct: 100 } };
+  assert.equal(V.transferState(at100).over, false, '100% without an exit code is not done');
+  assert.equal(V.transferMeter(at100), 99, 'and the bar does not claim it');
+  assert.equal(V.transferState({ phase: 'finished', rc: '23', progress: { pct: 100 } }).kind, 'bad');
+  assert.equal(V.transferMeter({ phase: 'finished', rc: '23', progress: { pct: 100 } }), 99);
+  assert.equal(V.transferState({ phase: 'finished', rc: '24' }).label, 'copied with warnings');
+  assert.equal(V.transferState({ phase: 'finished', rc: 'cancelled' }).label, 'cancelled');
+  assert.equal(V.transferState({ phase: 'interrupted' }).over, true);
+  assert.equal(V.transferState({ phase: 'running', scanning: true }).label, 'scanning');
+  assert.equal(V.transferState({ phase: 'unconfirmed' }).over, false);
+  assert.equal(V.transferMeter({ phase: 'running' }), 0);
+});
+
+test('only a confirmed launch toasts "copy started" (daybreak review)', () => {
+  assert.deepEqual(V.startToast({ phase: 'running' }), ['copy started', 'ok']);
+  assert.equal(V.startToast({ phase: 'unconfirmed' })[1], 'warn');
+  assert.equal(V.startToast({ phase: 'preparing' })[1], 'warn');
+  assert.equal(V.startToast(undefined)[1], 'warn');
+});
+
+test('a new folder name with surrounding spaces is refused, not trimmed (daybreak review)', () => {
+  assert.match(V.newFolderError(' copy'), /space/);
+  assert.match(V.newFolderError('copy '), /space/);
+  assert.equal(V.newFolderError('my copy'), '');
+});
+
+test('"copy completed" heads owed cleanup only after a copy that completed (daybreak review)', () => {
+  assert.match(V.transferCleanupLabel({ phase: 'finished', rc: '0' }), /^copy completed/);
+  assert.match(V.transferCleanupLabel({ phase: 'finished', rc: '24' }), /^copy completed/);
+  for (const v of [{ phase: 'finished', rc: 'cancelled' }, { phase: 'finished', rc: '23' }, { phase: 'interrupted' }, { phase: 'setup_failed' }]) {
+    assert.equal(V.transferCleanupLabel(v), 'cleanup owed: ', JSON.stringify(v));
+  }
+});
+
+test('the start-copy body uses the confirmed paths and the revisions they were listed under (fred on PR 142)', () => {
+  const src = { id: 2, name: 'pm1', box_rev: 5 }, dst = { id: 7, name: 'pmstor01', box_rev: 3 };
+  const c = V.transferConfirmation(src, { box_rev: 5, path: '/home/u/dl/x', rel: 'dl/x' }, dst, { box_rev: 3, path: '/home/v/in', rel: 'in', dirs: [] }, 'x copy');
+  // The destination was edited (rev 4) after it was listed: the body still
+  // names rev 3, so the server refuses with 409 instead of copying to the
+  // record's new target.
+  dst.box_rev = 4;
+  assert.deepEqual(V.transferRequest(c), { dst_box: 7, dst_rev: 3, src_path: '/home/u/dl/x', dst_path: '/home/v/in/x copy' });
+  assert.equal(c.srcRev, 5);
+});
+
+test('the confirmation names both exact paths and says the source stays untouched', () => {
+  const c = V.transferConfirmation({ id: 2, name: 'pm1' }, { box_rev: 1, path: '/home/u/dl/x' }, { id: 7, name: 'pmstor01' }, { box_rev: 1, path: '/home/v', dirs: ['taken'] }, 'taken');
+  assert.match(c.lines.join('\n'), /from pm1: \/home\/u\/dl\/x\//);
+  assert.match(c.lines.join('\n'), /to pmstor01: \/home\/v\/taken\/ \(a new folder/);
+  assert.match(c.lines.join('\n'), /source stays untouched: nothing in \/home\/u\/dl\/x on pm1 is moved, changed or deleted/);
+  assert.equal(c.exists, true, 'a name already listed in the parent is flagged before the server refuses it');
+});
+
+test('picker paths stay relative to the home and climb no higher', () => {
+  assert.equal(V.homeLabel(''), '~');
+  assert.equal(V.homeLabel('a/b'), '~/a/b');
+  assert.equal(V.joinPath('', 'x'), 'x');
+  assert.equal(V.joinPath('a/b/', 'x'), 'a/b/x');
+  assert.equal(V.parentRel('a/b'), 'a');
+  assert.equal(V.parentRel('a'), '');
+  assert.equal(V.parentRel(''), null);
+});
+
+test('a new folder name is one plain name', () => {
+  assert.equal(V.newFolderError('from pm1'), '');
+  for (const bad of ['', ' ', '.', '..', 'a/b', "it's", 'a"b', 'a\\b', 'a,b', '-x', 'a\nb', 'x'.repeat(256)]) {
+    assert.notEqual(V.newFolderError(bad), '', JSON.stringify(bad));
+  }
+});
+
+test('a reconnect reloads the transfers list on the transfers tab (fred on PR 142)', () => {
+  assert.deepEqual(V.resyncLoads('box', 'transfers', 2), ['detail', 'transfers']);
+  assert.deepEqual(V.resyncLoads('box', 'overview', 2), ['detail']);
+  assert.deepEqual(V.resyncLoads('alerts', '', null), ['alerts']);
+  assert.deepEqual(V.resyncLoads('fleet', '', null), []);
+});
+
+test('a start that answers late resets only its own draft (fred on PR 143)', () => {
+  const a = { box: 2, confirm: {} }, blankA = { box: 2 };
+  assert.equal(V.draftAfterStart(a, a, blankA), blankA, 'the draft that started is cleared');
+  const b = { box: 1, src: 'typed meanwhile' };
+  assert.equal(V.draftAfterStart(b, a, blankA), b, 'another box\'s draft opened while the start ran survives');
+  assert.equal(V.draftAfterStart(null, a, blankA), null);
+});

@@ -1202,6 +1202,8 @@ func TestMonitorOnly(t *testing.T) {
 		"POST " + boxRoute + "/rtorrent/torrents",
 		"POST " + boxRoute + "/rtorrent/discovery",
 		"POST " + boxRoute + "/containers/{cid}/{action}",
+		"POST " + boxRoute + "/transfers",
+		"POST " + boxRoute + "/transfers/{tid}/{action}",
 	}
 	if !slices.Equal(srv.boxWrites, want) {
 		t.Fatalf("guarded routes:\n%s\nwant:\n%s", strings.Join(srv.boxWrites, "\n"), strings.Join(want, "\n"))
@@ -1220,6 +1222,7 @@ func TestMonitorOnly(t *testing.T) {
 		box + "/qbt/torrents/" + h + "/remove-data?rev=0", box + "/qbt/torrents", box + "/qbt/discovery",
 		box + "/rtorrent/torrents/" + h + "/stop?rev=0", box + "/rtorrent/torrents", box + "/rtorrent/discovery",
 		box + "/containers/c1/restart",
+		box + "/transfers?rev=0", box + "/transfers/1/cancel?rev=0",
 	}
 	// Off: these reach their handlers (which then fail on the unprobed box,
 	// never with the monitor-only refusal).
@@ -1315,5 +1318,28 @@ func TestBoxRevisionRecheckedAfterBody(t *testing.T) {
 	<-done
 	if rr.Code != 409 || !strings.Contains(rr.Body.String(), "edited since") {
 		t.Fatalf("%d %s", rr.Code, rr.Body.String())
+	}
+}
+
+// The transfer picker's folder listing reads only, so monitor-only does
+// not refuse it, but it still names the revision the form was drawn from:
+// none is 400, another is 409 (before any SSH).
+func TestTransferDirsNeedRevision(t *testing.T) {
+	srv, _ := newTestServer(t)
+	hdr := map[string]string{"Origin": "http://dash.local:8080"}
+	b := &store.Box{Name: "x", Host: "x.invalid", User: "u", Port: 22, Enabled: true}
+	if err := srv.m.AddBox(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+	p := fmt.Sprintf("/api/boxes/%d/transfers/dirs", b.ID)
+	srv.SetMonitorOnly(true)
+	if code, body := do(t, srv, "POST", p, `{"path":""}`, hdr); code != 400 || !strings.Contains(body, "rev") {
+		t.Errorf("without rev: %d %s", code, body)
+	}
+	if code, body := do(t, srv, "POST", p+"?rev=99", `{"path":""}`, hdr); code != 409 {
+		t.Errorf("stale rev: %d %s", code, body)
+	}
+	if code, body := do(t, srv, "POST", p+"?rev=0", `{"path":"a/../b"}`, hdr); code == 403 || code == 200 {
+		t.Errorf("current rev: %d %s", code, body)
 	}
 }
