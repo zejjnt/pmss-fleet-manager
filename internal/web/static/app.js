@@ -38,6 +38,7 @@ const S = {
   torAdd: null, // open "add torrent" form: { urls, category, stopped, files: File[], busy }
   torrents: null, // fleet-wide torrent list from /api/torrents: [{id, name, status, status_reason, qbt}]
   pmdb: null, // pmdb.fyi catalogue standing from /api/pmdb, loaded on the settings view
+  plans: null, // the plan page's I/O and CPU priorities from /api/plans, loaded on the settings view
   logView: null, // open log on the logs tab: { kind: 'file'|'ctr', key, label, text, busy, err, at }
   logOpen: new Set(), // directories whose "older / rotated" group the user expanded on the logs tab
   add: { mode: 'add', step: 1, form: null, errors: {}, detect: null, busy: false, editId: null },
@@ -45,6 +46,7 @@ const S = {
   transfers: null, // box-to-box copies from /api/transfers, loaded on a box's transfers tab
   xferDraft: null, // the "copy to another box" form of the open box (see blankXferDraft)
   xferFocus: null, // a transfer just started: its card is scrolled to and highlighted once
+  pw: null, // the open "change password" panel of a box (see blankPw); dropped on leaving the box
   torSort: loadTorSort(), // column sort per torrent table ('qbt', 'rtorrent', 'all'): { key, dir } or null for the default order
 };
 // The torrent tables' sort is a per-browser convenience: kept in
@@ -94,6 +96,38 @@ function retryNote(b) {
   return `retry ${s < 5 ? 'now' : s < 90 ? `in ${s}s` : `in ${Math.round(s / 60)} min`}${b.backoff ? ', backed off' : ''}`;
 }
 function planOf(b) { return b.plan || b.service?.product || ''; }
+/* ----- plan priorities (I/O and CPU weights) ----- */
+// tierText prints one priority as the plan page does: "Standard (100)".
+function tierText(w, tier) { return w ? `${tier} (${w})` : ''; }
+function tierSourceNote(src, listing) {
+  return src === 'manual' ? ' <span class="muted" title="typed in on the box">·manual</span>' : src === 'catalogue' ? ` <span class="muted" title="from the Pulsed Media plan page${listing ? `, its listing “${esc(listing)}”` : ''}">·page</span>` : '';
+}
+// tiersTag is the card tag, "IO 100 · CPU 500", with the tiers in the tooltip.
+function tiersTag(b) {
+  const t = b.tiers;
+  if (!t || (!t.io_weight && !t.cpu_weight)) return '';
+  const title = `I/O priority ${tierText(t.io_weight, t.io_tier) || 'unknown'} · CPU priority ${tierText(t.cpu_weight, t.cpu_tier) || 'unknown'}${t.cores ? ` · ${t.cores} cores` : ''}`;
+  return `<span class="tag" title="${esc(title)}">io ${t.io_weight || '?'} · cpu ${t.cpu_weight || '?'}</span>`;
+}
+// tiersNote says why a priority is missing and offers the page read.
+function tiersNote(b, t) {
+  const name = planOf(b);
+  const btn = (label) => `<button class="small ghost" data-act="settings:plans-sync">${label}</button>`;
+  switch (t.lookup) {
+    case 'no-catalogue': return `plan page not read yet ${btn('read plan page')}`;
+    case 'unknown': return `“${esc(name)}” is not on the plan page (older plans are not listed): type the weights in edit ${btn('read again')}`;
+    case 'ambiguous': return `the plan page lists “${esc(name)}” twice with different priorities: type the weights in edit`;
+    case 'matched': return 'the plan page gives no value for this: type it in edit';
+    default: return 'no plan name to look up: set the plan, or type the weights in edit';
+  }
+}
+function tiersRows(b) {
+  const t = b.tiers || {};
+  const io = tierText(t.io_weight, t.io_tier), cpu = tierText(t.cpu_weight, t.cpu_tier);
+  return `<div><span>I/O priority</span><span>${io ? esc(io) + tierSourceNote(t.io_source, t.product) : '—'}</span></div>
+      <div><span>CPU priority</span><span>${cpu ? esc(cpu) + tierSourceNote(t.cpu_source, t.product) : '—'}${t.cores ? ` <span class="muted">· ${t.cores} cores</span>` : ''}</span></div>
+      ${!io || !cpu ? `<div><span></span><span class="muted">${tiersNote(b, t)}</span></div>` : ''}`;
+}
 const boxById = (id) => S.boxes.find((b) => b.id === id);
 // serviceActive mirrors the server's ServiceActive: Active and Suspended
 // services count towards costs and renewals, every other status is history.
@@ -183,11 +217,12 @@ function route() {
   }
   if (S.view === 'alerts') void loadAlerts();
   if (S.view === 'torrents') void loadTorrents();
-  if (S.view === 'settings') { S.settingsDraft = settingsDraftOf(S.settings); S.settingsTouched = {}; void loadServices(); void loadPMDB(); }
+  if (S.view === 'settings') { S.settingsDraft = settingsDraftOf(S.settings); S.settingsTouched = {}; void loadServices(); void loadPMDB(); void loadPlans(); }
   S.filter = '';
   S.torAdd = null;
   S.logView = null;
   S.logOpen = new Set();
+  if (S.pw && !S.pw.busy && (S.view !== 'box' || S.pw.box !== S.selId)) S.pw = null; // typed passwords do not outlive the page they were typed on
   render();
 }
 const go = (hash) => { location.hash = hash; };
@@ -198,7 +233,7 @@ const go = (hash) => { location.hash = hash; };
 // services and alerts lists). A successful save bumps the sequence too, so
 // a GET that started before the save cannot land after it with the old
 // values. Boxes and the alert badge carry revisions and merge on their own.
-let stateSeq = 0, servicesSeq = 0, alertsSeq = 0, pmdbSeq = 0;
+let stateSeq = 0, servicesSeq = 0, alertsSeq = 0, pmdbSeq = 0, plansSeq = 0;
 async function loadState() {
   const seq = ++stateSeq;
   try {
@@ -275,9 +310,9 @@ async function loadTorrents() {
 // stored), so the draft starts them blank and a save sends them only when
 // typed; SECRET_SETTINGS are the fields a settings event must not overwrite
 // in an open draft.
-const SECRET_SETTINGS = new Set(['pm_api_key', 'pmdb_upload_key']);
+const SECRET_SETTINGS = new Set(['pm_api_key']);
 function settingsDraftOf(settings) {
-  return { ...settings, pm_api_key: '', clear_pm_api_key: false, pmdb_upload_key: '', clear_pmdb_upload_key: false };
+  return { ...settings, pm_api_key: '', clear_pm_api_key: false };
 }
 let xferSeq = 0;
 async function loadTransfers() {
@@ -306,6 +341,14 @@ async function loadPMDB() {
   try { next = await api('GET', BASE + '/api/pmdb'); } catch (e) { next = { enabled: false, hosts: [], error: e.message }; }
   if (seq !== pmdbSeq) return;
   S.pmdb = next;
+  if (S.view === 'settings') render();
+}
+async function loadPlans() {
+  const seq = ++plansSeq;
+  let next;
+  try { next = await api('GET', BASE + '/api/plans'); } catch (e) { next = { configured: false, plans: [], error: e.message }; }
+  if (seq !== plansSeq) return;
+  S.plans = next;
   if (S.view === 'settings') render();
 }
 async function loadServices() {
@@ -392,7 +435,7 @@ function connectEvents() {
       if (S.view !== 'settings') { render(); return; }
       for (const k of Object.keys(S.settings)) if (!S.settingsTouched[k] && !SECRET_SETTINGS.has(k)) S.settingsDraft[k] = S.settings[k];
       applyTheme(S.settingsDraft.theme);
-      void loadPMDB(); // the other tab may have switched the catalogue off or changed its key: the panel follows
+      void loadPMDB(); // the other tab may have switched the catalogue off or changed the identifier: the panel follows
       render();
     });
   });
@@ -401,6 +444,14 @@ function connectEvents() {
     pfmRevisions.acceptAlerts(S, e.alerts_unacked, e.alerts_rev || 0);
     await loadState();
     if (S.view === 'settings') void loadServices();
+    else if (S.view === 'box' && S.selId) void loadDetail(S.selId);
+    else render();
+  });
+  es.addEventListener('plans', async (ev) => {
+    const e = JSON.parse(ev.data);
+    pfmRevisions.acceptAlerts(S, e.alerts_unacked, e.alerts_rev || 0);
+    await loadState(); // every box's tiers were re-resolved
+    if (S.view === 'settings') void loadPlans();
     else if (S.view === 'box' && S.selId) void loadDetail(S.selId);
     else render();
   });
@@ -461,7 +512,7 @@ function renderSide() {
       <div><span>storage</span><b>${fmtBytes(t.disk_quota || 0, 1)}</b></div>
       <div><span>last poll</span><b>${fmtAgo(t.last_poll)}</b></div>
       <div class="conn ${S.live ? 'live' : ''}"><span class="dot"></span>${S.live ? 'live updates' : 'reconnecting…'}</div>
-      ${S.monitorOnly ? '<div class="muted" title="started with -monitor-only: torrent, client, discovery, container and transfer actions are refused; monitoring runs as usual">monitor-only</div>' : ''}
+      ${S.monitorOnly ? '<div class="muted" title="started with -monitor-only: torrent, client, discovery, container, transfer and password actions are refused; monitoring runs as usual">monitor-only</div>' : ''}
     </div>`;
 }
 
@@ -471,6 +522,11 @@ function renderMain() {
   // event, a keystroke in the filter): keep where the reader was.
   const prevLog = $('#logview'), prevList = $('.loglist');
   const logTop = prevLog ? prevLog.scrollTop : null, listTop = prevList ? prevList.scrollTop : null;
+  // The password panel's fields too: a poll of the box lands every few
+  // seconds, and must not take the caret out of a half-typed password.
+  const ae = document.activeElement;
+  const pwKey = ae && m.contains(ae) && ae.dataset.pw && ae.type !== 'checkbox' ? ae.dataset.pw : '';
+  const pwSel = pwKey ? [ae.selectionStart, ae.selectionEnd] : null;
   switch (S.view) {
     case 'box': m.innerHTML = viewBox(); break;
     case 'torrents': m.innerHTML = viewTorrents(); break;
@@ -479,6 +535,8 @@ function renderMain() {
     case 'settings': m.innerHTML = viewSettings(); break;
     default: m.innerHTML = viewFleet();
   }
+  const pwEl = pwKey ? m.querySelector(`[data-pw="${pwKey}"]`) : null;
+  if (pwEl) { pwEl.focus(); pwEl.setSelectionRange(pwSel[0], pwSel[1]); }
   const ll = $('.loglist');
   if (ll && listTop !== null) ll.scrollTop = listTop;
   const lv = $('#logview');
@@ -490,7 +548,7 @@ function renderMain() {
     const b = curBox();
     if (b?.status === 'disabled') {
       // Polling is off: the server refuses every action, so say so up front.
-      m.querySelectorAll('button[data-act^="qbt:"], button[data-act^="tor:"], button[data-act^="tor-add:"], button[data-act^="disc:"], button[data-act^="ctr:"], button[data-act^="log:"], button[data-act="du"]').forEach((el) => {
+      m.querySelectorAll('button[data-act^="qbt:"], button[data-act^="tor:"], button[data-act^="tor-add:"], button[data-act^="disc:"], button[data-act^="ctr:"], button[data-act^="log:"], button[data-act="du"], button[data-act="pw:submit"]').forEach((el) => {
         el.disabled = true;
         el.title = 'polling is disabled for this box; enable it to run actions';
       });
@@ -498,7 +556,7 @@ function renderMain() {
       // No complete probe of this box since it was added, moved or the
       // dashboard started: the server refuses everything that would act
       // on facts read from it (its UID, container IDs, the log list).
-      m.querySelectorAll('button[data-act^="qbt:"], button[data-act^="tor:"], button[data-act^="tor-add:"], button[data-act^="disc:"], button[data-act^="ctr:"], button[data-act^="log:"]').forEach((el) => {
+      m.querySelectorAll('button[data-act^="qbt:"], button[data-act^="tor:"], button[data-act^="tor-add:"], button[data-act^="disc:"], button[data-act^="ctr:"], button[data-act^="log:"], button[data-act="pw:submit"]').forEach((el) => {
         el.disabled = true;
         el.title = 'waiting for the first poll of this box before running actions';
       });
@@ -558,6 +616,24 @@ function torrentsCell(b) {
   const ratio = b.qbt.enabled ? ` <span class="muted">r${b.qbt.global_ratio ? b.qbt.global_ratio.toFixed(2) : '—'}</span>` : '';
   return `${ct.torrents}${ratio}`;
 }
+// iowaitCell: the host's iowait now and averaged over the last 15 / 30 /
+// 60 minutes of this dashboard's polls, top right of the card on one line
+// (a window with no poll yet shows —).
+function iowaitCell(b) {
+  return `<span class="iowait" title="${esc(iowaitTitle(b))}"><span class="l">iowait</span> ${iowaitText(b)}</span>`;
+}
+// iowaitText is "3% · 2% · 4% · 5%" (now · 15m · 30m · 1h); iowaitTitle the tooltip.
+function iowaitText(b) {
+  const h = b.host_sys, w = h.iowait || {};
+  const avg = (v, n) => (n ? fmtPct(v) : '—');
+  return `${h.cpu_ok ? fmtPct(h.cpu_iowait_pct) : '—'} <span class="muted">· ${avg(w.avg15, w.n15)} · ${avg(w.avg30, w.n30)} · ${avg(w.avg60, w.n60)}</span>`;
+}
+// The four readings are repeated in words so a clipped cell still tells.
+function iowaitTitle(b) {
+  const h = b.host_sys, w = h.iowait || {};
+  const avg = (v, n) => (n ? fmtPct(v) : 'no polls yet');
+  return `host iowait: now ${h.cpu_ok ? fmtPct(h.cpu_iowait_pct) : 'unknown'} · 15 min ${avg(w.avg15, w.n15)} · 30 min ${avg(w.avg30, w.n30)} · 1 h ${avg(w.avg60, w.n60)} (means over this dashboard's polls, ${w.n15 || 0} / ${w.n30 || 0} / ${w.n60 || 0} of them; the windows restart with the dashboard)`;
+}
 function fleetCards() {
   const dt = S.settings.disk_threshold_pct || 90, tt = S.settings.traffic_threshold_pct || 90;
   return `<div class="cards" style="--card-min:${cardMin()}px">${S.boxes.map((b) => {
@@ -565,9 +641,9 @@ function fleetCards() {
     return `
     <div class="card click" data-go="/box/${b.id}">
       <div class="card-head">
-        <div class="card-title"><span class="led ${b.status}" title="${esc(statusLabel(b.status))}${b.status_reason ? ' — ' + esc(b.status_reason) : ''}"></span><span class="n">${esc(b.name)}</span></div>
+        <div class="card-title"><span class="led ${b.status}" title="${esc(statusLabel(b.status))}${b.status_reason ? ' — ' + esc(b.status_reason) : ''}"></span><span class="n">${esc(b.name)}</span>${iowaitCell(b)}</div>
         <div class="sub">${esc(b.hostname || b.host)}${b.status_reason ? ` · <span class="${b.status === 'offline' ? 'bad' : 'warn'}">${esc(b.status_reason)}</span>` : ''}${(() => { const n = retryNote(b); return n ? ` · <span class="muted">${esc(n)}</span>` : ''; })()}</div>
-        <div class="tags"><span class="tag">${esc(b.type)}</span>${planOf(b) ? `<span class="tag" title="plan">${esc(planOf(b))}</span>` : ''}${b.host_sys.cpu_short ? `<span class="tag" title="${esc(b.host_sys.cpu_model)}">${esc(b.host_sys.cpu_short)}${b.host_sys.hw_encode === 'QSV' || b.host_sys.hw_encode === 'VAAPI' || b.host_sys.hw_encode === 'NVENC' ? ' · ' + esc(b.host_sys.hw_encode) : ''}</span>` : ''}${b.qbt.enabled && b.qbt.version ? `<span class="tag" title="qBittorrent${b.qbt.update_available ? ', update available' : ''}">qbt ${esc(b.qbt.version)}${b.qbt.update_available ? ' ↑' : ''}</span>` : ''}${b.rtorrent?.enabled && b.rtorrent.version ? `<span class="tag" title="rTorrent">rt ${esc(b.rtorrent.version)}</span>` : ''}${discoveryTag(b.qbt)}</div>
+        <div class="tags"><span class="tag">${esc(b.type)}</span>${planOf(b) ? `<span class="tag" title="plan">${esc(planOf(b))}</span>` : ''}${tiersTag(b)}${b.host_sys.cpu_short ? `<span class="tag" title="${esc(b.host_sys.cpu_model)}">${esc(b.host_sys.cpu_short)}${b.host_sys.hw_encode === 'QSV' || b.host_sys.hw_encode === 'VAAPI' || b.host_sys.hw_encode === 'NVENC' ? ' · ' + esc(b.host_sys.hw_encode) : ''}</span>` : ''}${b.qbt.enabled && b.qbt.version ? `<span class="tag" title="qBittorrent${b.qbt.update_available ? ', update available' : ''}">qbt ${esc(b.qbt.version)}${b.qbt.update_available ? ' ↑' : ''}</span>` : ''}${b.rtorrent?.enabled && b.rtorrent.version ? `<span class="tag" title="rTorrent">rt ${esc(b.rtorrent.version)}</span>` : ''}${discoveryTag(b.qbt)}</div>
       </div>
       <div style="display:grid;gap:8px">
         <div><div class="kv"><span>disk</span><b>${b.disk.ok || b.disk.quota_bytes ? `${fmtBytes(b.disk.used_bytes, 1)} / ${fmtBytes(b.disk.quota_bytes, 1)}` : 'n/a'}</b></div>
@@ -586,7 +662,7 @@ function fleetCards() {
 function fleetTable() {
   const dt = S.settings.disk_threshold_pct || 90, tt = S.settings.traffic_threshold_pct || 90;
   return `<div class="table fleet-table">
-    <div class="trow head"><span>box</span><span>type</span><span>host cpu</span><span>disk</span><span>upload 30d</span><span>up / down</span><span>torrents</span><span>cpu/ram</span><span>host up</span></div>
+    <div class="trow head"><span>box</span><span>type</span><span>host cpu</span><span>disk</span><span>upload 30d</span><span>up / down</span><span>torrents</span><span>cpu/ram</span><span title="host iowait: now · 15 min · 30 min · 1 h">iowait</span><span>host up</span></div>
     ${S.boxes.map((b) => `
     <div class="trow click" data-go="/box/${b.id}">
       <div style="display:flex;align-items:center;gap:8px;min-width:0"><span class="led ${b.status}"></span><div class="ellip"><div class="ellip" style="font-weight:600">${esc(b.name)}</div><div class="sub">${esc(b.hostname || b.host)}</div></div></div>
@@ -597,6 +673,7 @@ function fleetTable() {
       <span class="num"><span class="up">↑</span>${fmtBits(b.rates.up_bps)} <span class="down">↓</span>${fmtBits(b.rates.down_bps)}</span>
       <span class="num">${torrentsCell(b) || '—'}</span>
       <span class="num">${b.cpu.ok ? fmtPct(b.cpu.pct) : '—'} / ${b.ram.ok ? fmtPct(b.ram.pct) : '—'}</span>
+      <span class="num" title="${esc(iowaitTitle(b))}">${iowaitText(b)}</span>
       <span class="muted">${b.host_sys.uptime_sec ? fmtDur(b.host_sys.uptime_sec) : '—'}</span>
     </div>`).join('')}
   </div>`;
@@ -632,6 +709,7 @@ function viewBox() {
   return `
     <button class="crumb" data-go="/fleet">← fleet</button>
     ${boxHeader(b)}
+    ${S.pw && S.pw.box === b.id && !S.monitorOnly ? passwordPanel(b) : ''}
     ${boxTabStrip(tabs)}
     ${body}`;
 }
@@ -654,9 +732,42 @@ function boxActions(b) {
         ${b.status === 'disabled' ? '' : `<button data-act="refresh" title="${b.failures ? 'reconnect and poll now, ignoring the backoff' : 'poll now'}">${b.failures ? 'retry now' : 'refresh'}</button>`}
         ${boxInstallBtn(b, b.qbt)}
         ${boxPowerBtn(b, b.qbt)}
+        ${S.monitorOnly || b.status === 'disabled' ? '' : '<button data-act="pw:open" title="set a new password for this account on the box: Linux login, web panel and qBittorrent WebUI">password</button>'}
         <button data-go="/edit/${b.id}">edit</button>
         <button class="danger" data-act="remove" data-confirm="Remove ${esc(b.name)} from the fleet? Its alerts are deleted. Nothing on the box is touched.">remove</button>
       </div>`;
+}
+// The password panel's state: the two typed passwords, the places ticked,
+// whether the dashboard holds an SSH password for the box (null until the
+// record is read) and the last result.
+function blankPw(boxId) {
+  return { box: boxId, cur: '', neu: '', show: false, t: { account: true, web: true, qbt: true }, saved: null, busy: false, err: '', result: null };
+}
+function passwordPanel(b) {
+  const d = S.pw, type = d.show ? 'text' : 'password', off = d.busy ? 'disabled' : '';
+  const tick = (k, text) => `<label class="check" style="align-items:flex-start"><input type="checkbox" data-pw="t_${k}" ${d.t[k] ? 'checked' : ''} ${off}><span>${text}</span></label>`;
+  const again = b.qbt?.pmss_managed ? 'Pulsed Media\'s watchdog starts it again' : 'started again with the box\'s start command';
+  const curHint = d.saved === null ? '' : d.saved ? '(blank uses the saved SSH password)' : '(the one Pulsed Media\'s panel shows, unless you changed it)';
+  return `<div class="panel" style="margin-bottom:20px"><div class="tile-label">change the password of ${esc(b.user)} on ${esc(b.name)}</div>
+    <div class="muted" style="margin:6px 0 12px">Sets a new password in the places Pulsed Media's setup put the first one. Their client panel is not told: it keeps showing the old password, and a password reset from their side replaces this one again. Save the new password in your password manager first; the dashboard keeps it only where it logs in with it itself.</div>
+    <div class="f2">
+      <label class="f">current password <span class="hint">${curHint}</span><input data-pw="cur" type="${type}" value="${esc(d.cur)}" autocomplete="off" spellcheck="false" ${d.t.account ? off : 'disabled'}></label>
+      <label class="f">new password <span class="hint">(8 to 72 printable ASCII characters)</span>
+        <span style="display:flex;gap:6px"><input data-pw="neu" type="${type}" value="${esc(d.neu)}" autocomplete="new-password" spellcheck="false" ${off}><button type="button" class="small" data-act="pw:generate" ${off}>generate</button><button type="button" class="small ghost" data-act="pw:show">${d.show ? 'hide' : 'show'}</button></span></label>
+    </div>
+    <div style="display:grid;gap:8px;margin-top:12px">
+      ${tick('account', 'Linux account: SSH, SFTP and FTP logins. The box\'s own passwd sets it and asks for the current password; both go to it over SSH, never on a command line or into a file.')}
+      ${tick('web', `web panel: ruTorrent, the file manager and the other pages under /user-${esc(b.user)}/ (~/.lighttpd/.htpasswd). Only a bcrypt hash is sent to the box.`)}
+      ${tick('qbt', `qBittorrent WebUI: the password hash in qBittorrent.conf. Only the hash is sent to the box. A running client is stopped for the edit (it would write the old hash back when it exits) and ${again}.`)}
+    </div>
+    <div class="hint" style="margin-top:10px">The account goes first: if the box refuses the new password, nothing else is touched. Deluge and Transmission keep their own credentials.</div>
+    ${d.err ? `<div class="meta"><span class="bad">${esc(d.err)}</span></div>` : ''}
+    ${d.result ? `<div style="display:grid;gap:4px;margin-top:12px">${pfmView.passwordResultLines(d.result).map((l) => `<div class="${l.cls}">${esc(l.text)}</div>`).join('')}</div>` : ''}
+    <div class="actions" style="margin-top:12px">
+      <button ${boxRef(b)} data-act="pw:submit" ${off}>${d.busy ? 'changing… (stopping qBittorrent can take a minute)' : 'change password'}</button>
+      <button class="ghost" data-act="pw:close" ${off}>close</button>
+    </div>
+  </div>`;
 }
 function boxStatusLine(b) {
   return b.status_reason ? `<div class="meta"><span class="${b.status === 'offline' ? 'bad' : 'warn'}">${esc(statusLabel(b.status))} — ${esc(b.status_reason)}</span>${b.failures ? `<span class="muted" title="${b.backoff ? 'after repeated failures the dashboard retries less often, up to every 10 minutes; use retry now to reconnect immediately' : 'retrying at the normal interval'}">${retryNote(b) ? esc(retryNote(b)) + ' · ' : ''}${b.failures} failed</span>` : ''}</div>` : '';
@@ -744,6 +855,11 @@ function ovConnectionRow(q) {
   const port = q.listen_port ? ` · listen port ${q.listen_port}` : '';
   if (q.connection === 'connected') return `<div><span>connection</span><span>incoming OK${port}</span></div>`;
   const since = q.firewalled_since ? ` since ${fmtAgo(q.firewalled_since)}` : '';
+  if (q.connection === 'firewalled' && !q.total) {
+    // Nothing announced: no peer can learn the port, so libtorrent keeps
+    // saying firewalled whatever the port is. Not a warning, and not timed.
+    return `<div><span>connection</span><span class="muted" title="no torrents yet: no peer can learn the listen port, so libtorrent reports firewalled until the first torrent is announced and a peer connects; this says nothing about the port">firewalled (no torrents yet)${port}</span></div>`;
+  }
   return `<div><span>connection</span><span class="warn" title="${q.connection === 'firewalled' ? 'no peer has connected inbound yet: expected for a few minutes after a start, otherwise the listen port is wrong or not the one Pulsed Media assigned' : 'libtorrent reports no network connection'}">${q.connection === 'firewalled' ? 'firewalled' : 'disconnected'}${since}${port}</span></div>`;
 }
 function ovBinaryRow(q) {
@@ -815,6 +931,7 @@ function ovBoxPanel(b, q) {
 function ovPlanBillingPanel(b, renewDays) {
   return `<div class="panel rows"><div class="tile-label">plan &amp; billing</div>
       <div><span>plan</span><span>${esc(planOf(b) || '—')}${b.service && !b.plan ? ' <span class="muted" title="from the Pulsed Media API">·api</span>' : ''}</span></div>
+      ${tiersRows(b)}
       <div><span>renews</span><span class="${renewDays !== null && renewDays <= (S.settings.renewal_warn_days || 7) ? 'warn' : ''}">${renewalOf(b) ? `${esc(renewalOf(b))} (${renewDays < 0 ? 'overdue' : renewDays + 'd'})` : '—'}</span></div>
       ${b.service ? billingRows(b.service) : `<div><span>billing</span><span class="muted">${S.settings.has_pm_api_key ? 'no matching service in the API feed' : 'set a Pulsed Media API key in settings'}</span></div>`}
       <div><span>datacenter</span><span>${esc(b.datacenter || '—')}</span></div>
@@ -899,7 +1016,7 @@ function tabTorrents(b) {
   const clients = boxClients(b);
   // rTorrent stopped on purpose (~/.rtorrentDisable) with monitoring off:
   // say so rather than hiding the client, since that is the useful fact.
-  const rtOffNote = !b.rtorrent?.enabled && b.rtorrent?.disabled ? `<div class="empty" style="margin-bottom:12px">rTorrent is stopped on purpose on this box (<code>~/.rtorrentDisable</code>); monitoring is off.</div>` : '';
+  const rtOffNote = !b.rtorrent?.enabled && b.rtorrent?.disabled ? `<div class="empty" style="margin-bottom:12px">rTorrent is stopped on purpose on this box (~/.rtorrentDisable); monitoring is off.</div>` : '';
   if (clients.length === 0) return `${rtOffNote}<div class="empty">no torrent client is monitored on this box — enable qBittorrent or rTorrent under <a href="#/edit/${b.id}">edit</a>.</div>`;
   const f = S.filter.trim().toLowerCase();
   // Each client gets a table of its own, with its own header, counts,
@@ -1076,9 +1193,11 @@ function discoveryTag(q) {
 // Torrents header: every mechanism with its state, so "all off" is visible
 // too. Each is a toggle; enabling asks first, since that is the direction
 // that breaks private-tracker rules.
-// " · firewalled" in the torrents header while incoming connectivity is missing.
+// " · firewalled" in the torrents header while incoming connectivity is
+// missing; not for a client without torrents, whose flag cannot clear.
 function connectionNote(q) {
   if (!q.reachable || !q.connection || q.connection === 'connected') return '';
+  if (q.connection === 'firewalled' && !q.total) return '';
   return ` · <span class="warn" title="no incoming connections${q.listen_port ? ` on listen port ${q.listen_port}` : ''}${q.firewalled_since ? ` since ${fmtAgo(q.firewalled_since)}` : ''}">${esc(q.connection)}</span>`;
 }
 // A discovery setting as plain text, for monitor-only mode: the state
@@ -1366,14 +1485,14 @@ function tabStorage(b) {
 function tabTransfers(b) {
   const mine = (S.transfers || []).filter((v) => v.src_box === b.id || v.dst_box === b.id);
   const list = S.transfers === null ? '<div class="muted">loading…</div>'
-    : mine.length ? mine.map((v) => transferCard(v)).join('') : '<div class="empty">no copies from or to this box</div>';
+    : mine.length ? mine.map((v) => transferCard(v)).join('') : '<div class="empty">no copies or moves from or to this box</div>';
   return `${S.monitorOnly ? '' : transferForm(b)}<div style="display:grid;gap:12px;margin-top:16px">${list}</div>`;
 }
 // The copy form's state: per source box, reset when another box's page
 // opens. dst_rev is the destination record the operator chose; picker is
 // the open folder list, confirm the reviewed copy waiting for its start.
 function blankXferDraft(boxId) {
-  return { box: boxId, src: '', dst_box: '', dst_rev: 0, dst_parent: '', dst_name: '', busy: false, picker: null, confirm: null, err: '' };
+  return { box: boxId, src: '', dst_box: '', dst_rev: 0, dst_parent: '', dst_name: '', dst_mode: 'new', move: false, busy: false, picker: null, confirm: null, err: '' };
 }
 function transferForm(b) {
   if (S.xferDraft?.box !== b.id) S.xferDraft = blankXferDraft(b.id);
@@ -1382,31 +1501,47 @@ function transferForm(b) {
   const free = dst?.disk?.ok && dst.disk.quota_bytes ? Math.max(0, dst.disk.quota_bytes - dst.disk.used_bytes) : null;
   const ready = b.ready ? '' : 'disabled title="waiting for the first poll of this box"';
   if (d.confirm) return transferConfirmPanel(b, d);
-  return `<div class="panel"><div class="tile-label">copy a folder to another box</div>
-    <div class="muted" style="margin:6px 0 12px">The data goes straight from ${esc(b.name)} to the other box with rsync over SSH, never through this dashboard. Each copy uses its own key, allowed on the destination only to write into the new folder and only for 30 minutes from setup; it is removed when the copy ends. Symlinks and special files are skipped. Stop anything still writing to the source (a downloading torrent) first: files that change during the copy may arrive inconsistent.</div>
+  return `<div class="panel"><div class="tile-label">copy or move a folder to another box</div>
+    <div class="muted" style="margin:6px 0 12px">The data goes straight from ${esc(b.name)} to the other box with rsync over SSH, never through this dashboard. Each copy uses its own key, allowed on the destination only to write into the chosen folder and only for 30 minutes from setup; it is removed when the copy ends. Symlinks and special files are skipped. Stop anything still writing to the source (a downloading torrent) first: files that change during the copy may arrive inconsistent. When copying into an existing folder, stop anything using it on the destination too: a torrent seeding a file that gets replaced fails its checks.</div>
     <div style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
       <label class="f">folder to copy, on ${esc(b.name)} <span class="muted">(relative to home, or absolute)</span>
         <span style="display:flex;gap:6px"><input data-xf="src" value="${esc(d.src)}" placeholder="downloads/finished" spellcheck="false"><button type="button" class="small" ${boxRef(b)} data-act="xfer:browse" data-side="src" ${ready}>browse</button></span></label>
       <label class="f">destination box<select data-xf="dst_box"><option value="">choose…</option>${others.map((x) => `<option value="${x.id}" ${String(x.id) === String(d.dst_box) ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
         ${free !== null ? `<span class="hint">about ${esc(fmtBytes(free))} free in its quota (last poll; a copy that does not fit fails with “out of space”)</span>` : ''}</label>
-      <label class="f">in this existing folder there <span class="muted">(blank: its home)</span>
+      <label class="f">destination folder there <span class="muted">(existing; blank: its home)</span>
         <span style="display:flex;gap:6px"><input data-xf="dst_parent" value="${esc(d.dst_parent)}" placeholder="~" spellcheck="false"><button type="button" class="small" data-act="xfer:browse" data-side="dst" ${dst?.ready ? '' : 'disabled title="choose a destination box first"'}>browse</button></span></label>
-      <label class="f">new folder name <span class="muted">(must not exist yet)</span><input data-xf="dst_name" value="${esc(d.dst_name)}" placeholder="from-${esc(b.name.split(' ')[0])}" spellcheck="false"></label>
+    </div>
+    ${transferModeChoice(b, d)}
+    <div class="f" style="margin-top:10px;display:grid;gap:6px;font-size:11px;color:var(--muted)">afterwards
+      <label class="check"><input type="checkbox" data-xf="move" ${d.move ? 'checked' : ''}> move: remove the folder from ${esc(b.name)} once rsync reports every file delivered and checked (its exit code 0). Files changed meanwhile, symlinks and special files stay behind; a copy that ends any other way leaves the source as it is. Not with “keeping files already there”.</label>
     </div>
     ${d.picker ? folderPicker(d.picker) : ''}
     ${d.err ? `<div class="meta"><span class="bad">${esc(d.err)}</span></div>` : ''}
-    <div class="actions" style="margin-top:12px"><button ${boxRef(b)} data-act="xfer:review" ${d.busy ? 'disabled' : ready}>${d.busy ? 'checking…' : 'review copy'}</button></div>
+    <div class="actions" style="margin-top:12px"><button ${boxRef(b)} data-act="xfer:review" ${d.busy ? 'disabled' : ready}>${d.busy ? 'checking…' : d.move ? 'review move' : 'review copy'}</button></div>
+  </div>`;
+}
+// The destination's shape: one choice, each spelled out. Only the first
+// takes a name; the other two use the chosen folder itself, differing in
+// what happens to a file already there (see pfmView.transferMode).
+function transferModeChoice(b, d) {
+  const mode = pfmView.transferMode(d.dst_mode);
+  const radio = (m) => `<input type="radio" name="xfer-mode" data-xf="dst_mode" value="${m}" ${mode === m ? 'checked' : ''}>`;
+  return `<div class="f" style="margin-top:10px;display:grid;gap:6px;font-size:11px;color:var(--muted)">put the copy
+    <label class="check">${radio('new')} in a new folder inside it, named below (it must not exist yet)</label>
+    ${mode === 'new' ? `<input data-xf="dst_name" value="${esc(d.dst_name)}" placeholder="from-${esc(b.name.split(' ')[0])}" spellcheck="false" style="margin-left:22px;max-width:320px">` : ''}
+    <label class="check">${radio('keep')} straight into that folder, keeping files already there (only what is missing is copied)</label>
+    <label class="check">${radio('replace')} straight into that folder, replacing files that differ in size or time (the previous version is lost; identical ones are skipped)</label>
   </div>`;
 }
 // One folder at a time: its subfolders (bounded by the server), up, and
 // the choice. The source picks the folder to copy; the destination picks
-// the existing parent of the new folder.
+// the folder the copy goes into (or under).
 function folderPicker(P) {
   const L = P.listing, src = P.side === 'src';
   const head = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
       <span><span class="muted">${esc(P.boxName)}:</span> <b>${esc(L ? homeLabelOf(L) : '…')}</b></span>
       <span class="actions">${L && pfmView.parentRel(L.rel) !== null ? `<button type="button" class="small ghost" data-act="xfer:open" data-rel="${esc(pfmView.parentRel(L.rel))}">↑ up</button>` : ''}
-        ${L ? `<button type="button" class="small" data-act="xfer:pick" data-rel="${esc(L.rel)}" ${src && !L.rel ? 'disabled title="choose a folder inside the home, not the whole home"' : ''}>${src ? 'copy this folder' : 'put the new folder here'}</button>` : ''}
+        ${L ? `<button type="button" class="small" data-act="xfer:pick" data-rel="${esc(L.rel)}" ${src && !L.rel ? 'disabled title="choose a folder inside the home, not the whole home"' : ''}>${src ? 'copy this folder' : 'use this folder'}</button>` : ''}
         <button type="button" class="small ghost" data-act="xfer:close">close</button></span></div>`;
   let body;
   if (P.busy) body = '<div class="muted">reading…</div>';
@@ -1422,12 +1557,12 @@ function folderPicker(P) {
 function homeLabelOf(L) { return `${pfmView.homeLabel(L.rel)}  (${L.path})`; }
 function transferConfirmPanel(b, d) {
   const c = d.confirm;
-  return `<div class="panel"><div class="tile-label">confirm the copy</div>
-    <div style="display:grid;gap:6px;margin:10px 0">${c.lines.map((l, i) => `<div class="${i === 2 ? 'ok' : ''}">${esc(l)}</div>`).join('')}</div>
+  return `<div class="panel"><div class="tile-label">confirm the ${c.move ? 'move' : 'copy'}</div>
+    <div style="display:grid;gap:6px;margin:10px 0">${c.lines.map((l, i) => `<div class="${i === 2 ? (c.move ? 'warn' : 'ok') : ''}">${esc(l)}</div>`).join('')}</div>
     ${c.exists ? `<div class="meta"><span class="bad">${esc(c.name)} already exists in that folder: the copy will be refused. Go back and choose another name.</span></div>` : ''}
-    <div class="muted">Symlinks and special files are skipped. Progress shows below once it starts; cancel keeps what arrived complete.</div>
+    <div class="muted">Symlinks and special files are skipped. Progress shows below once it starts; cancel keeps what arrived complete${c.move ? ' and leaves the source as it is; the removal itself, once it begins, cannot be stopped' : ''}.</div>
     <div class="actions" style="margin-top:12px">
-      <button data-act="xfer:start" ${d.busy || c.exists ? 'disabled' : ''}>${d.busy ? 'setting up…' : 'start copy'}</button>
+      <button data-act="xfer:start" ${d.busy || c.exists ? 'disabled' : ''}>${d.busy ? 'setting up…' : c.move ? 'start move' : 'start copy'}</button>
       <button class="ghost" data-act="xfer:back" ${d.busy ? 'disabled' : ''}>back</button>
     </div>
   </div>`;
@@ -1453,27 +1588,39 @@ async function pickerOpen(rel) {
   P.busy = false; render();
 }
 function transferCard(v) {
-  const st = pfmView.transferState(v), p = v.progress, src = boxById(v.src_box);
+  const st = pfmView.transferState(v), p = v.progress, src = boxById(v.src_box), dst = boxById(v.dst_box), modeLabel = pfmView.transferModeLabel(v);
   const name = (n, id) => esc(n || `box ${id} (removed)`);
-  const prog = v.phase === 'running' && p ? `${esc(fmtBytes(p.bytes))} · ${esc(p.rate)} · ${esc(p.time)} left · ~${p.pct}% (rsync's estimate)${p.total ? ` · ${p.total - p.to_check}/${p.total} checked` : ''}` : '';
+  const counts = [];
+  if (v.kept) counts.push(`${v.kept} existing files kept`);
+  if (v.conflicts) counts.push(`${v.conflicts} name conflicts (a file against a folder) skipped`);
+  const removing = v.move && v.stage === 'remove';
+  const prog = v.phase === 'running' && p && !removing ? `${esc(fmtBytes(p.bytes))} · ${esc(p.rate)} · ${esc(p.time)} left · ~${p.pct}% (rsync's estimate)${p.total ? ` · ${p.total - p.to_check}/${p.total} checked` : ''}` : '';
   const btn = [];
-  if (!S.monitorOnly && src && !v.source_lost && (v.phase === 'running' || v.phase === 'unconfirmed')) btn.push(`<button class="small danger" ${boxRef(src)} data-act="xfer:cancel" data-id="${v.id}" data-confirm="Stop this copy? Files that arrived complete stay on the destination; the one in flight is discarded.">cancel</button>`);
+  if (!S.monitorOnly && src && !v.source_lost && !removing && (v.phase === 'running' || v.phase === 'unconfirmed')) btn.push(`<button class="small danger" ${boxRef(src)} data-act="xfer:cancel" data-id="${v.id}" data-confirm="Stop this ${v.move ? 'move' : 'copy'}? Files that arrived complete stay on the destination; the one in flight is discarded${v.move ? '; the source is left as it is' : ''}.">cancel</button>`);
   if (!S.monitorOnly && src && st.over && v.cleanup?.length) btn.push(`<button class="small" ${boxRef(src)} data-act="xfer:cleanup" data-id="${v.id}">retry cleanup</button>`);
+  // A source that stopped answering (or now names another machine, or is
+  // deleted): the key line on the destination can go without it, under the
+  // destination's own revision, and the job's tracking can be stopped,
+  // each on its own word. Neither says the copy ended.
+  if (!S.monitorOnly && dst && !st.over && v.key_revocable) btn.push(`<button class="small" ${boxRef(dst)} data-act="xfer:revoke" data-id="${v.id}" data-confirm="Remove this job's key line from the destination's authorized_keys? A copy still connected keeps its session (the key's 30-minute expiry would have let it too); no new login with the key is possible afterwards. The ${v.move ? 'move' : 'copy'} stays listed and both accounts stay reserved.">revoke destination key</button>`);
   if (v.source_lost && v.phase !== 'preparing') btn.push(`<button class="small ghost" data-act="xfer:dismiss" data-id="${v.id}" data-force="1" data-confirm="The source box is gone or points elsewhere, so this copy can no longer be checked, stopped or cleaned up from here. It may still be running. Forget it anyway? Its job directory on the source and its key line on the destination would have to be removed by hand.">forget</button>`);
+  if (v.source_unreadable && !v.source_lost && !st.over) btn.push(`<button class="small ghost" data-act="xfer:dismiss" data-id="${v.id}" data-force="1" data-confirm="The source has not answered for a while, so this ${v.move ? 'move' : 'copy'} cannot be checked or stopped from here. It may still be running there${v.move ? ', and a move removes its source files once its copy ends' : ''}. Stopping tracking only forgets it here: the source box and the destination account become free for new transfers, and a later move into that account would not know files may still be landing. ${v.cleanup?.length ? 'Left to remove by hand unless done first: ' + esc(v.cleanup.join('; ')) + '. ' : ''}Stop tracking anyway?">stop tracking</button>`);
   if (st.over) btn.push(`<button class="small ghost" data-act="xfer:dismiss" data-id="${v.id}" ${v.cleanup?.length ? `data-force="1" data-confirm="Cleanup is still owed: ${esc(v.cleanup.join('; '))}. Forget this copy anyway? Those items would have to be removed by hand."` : ''}>dismiss</button>`);
   return `<div class="panel xfer" id="xfer-${Number(v.id)}">
     <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:baseline">
-      <div><span class="${st.kind}">${esc(st.label)}</span> <span class="muted">${name(v.src_name, v.src_box)}:</span>${esc(v.src_path)} <span class="muted">→ ${name(v.dst_name, v.dst_box)}:</span>${esc(v.dst_path)}</div>
+      <div><span class="${st.kind}">${esc(st.label)}</span> <span class="muted">${name(v.src_name, v.src_box)}:</span>${esc(v.src_path)} <span class="muted">${v.move ? '⇢ move to' : '→'} ${name(v.dst_name, v.dst_box)}:</span>${esc(v.dst_path)}${modeLabel ? ` <span class="muted">(${esc(modeLabel)})</span>` : ''}</div>
       <div class="actions">${btn.join('')}</div>
     </div>
     ${st.over ? '' : `<div class="meter thick" style="margin:10px 0 6px"><i style="width:${pfmView.transferMeter(v)}%"></i></div>`}
     ${prog ? `<div class="meta"><span>${prog}</span></div>` : ''}
     ${v.result ? `<div class="meta"><span class="${st.kind}">${esc(v.result)}</span></div>` : ''}
     ${v.phase === 'unconfirmed' ? '<div class="meta"><span class="warn">the launch did not confirm; the next status read shows whether the copy started (it is never started twice)</span></div>' : ''}
+    ${removing && !st.over ? '<div class="meta"><span class="muted">the copy ended clean; the source files are being removed (this step cannot be cancelled: every file it removes is on the destination)</span></div>' : ''}
     ${v.cleanup?.length ? `<div class="meta"><span class="warn">${esc(pfmView.transferCleanupLabel(v))}${esc(v.cleanup.join('; '))}</span></div>` : ''}
     ${v.blocked ? `<div class="meta"><span class="bad">${esc(v.blocked)}</span></div>` : ''}
     ${v.status_error && !st.over ? `<div class="meta"><span class="warn">${v.last_seen && !String(v.last_seen).startsWith('0001') ? 'last seen ' + esc(fmtAgo(v.last_seen)) + ' — ' : ''}${esc(v.status_error)}</span></div>` : ''}
     ${v.skipped && !st.over ? `<div class="meta"><span class="muted">${v.skipped} symlinks or special files skipped so far</span></div>` : ''}
+    ${counts.length && !st.over ? `<div class="meta"><span class="muted">${esc(counts.join(' · '))} so far</span></div>` : ''}
     ${v.errors && !st.over ? `<pre class="logview" style="max-height:160px;margin-top:8px">${esc(v.errors)}</pre>` : ''}
     <div class="meta"><span class="muted">started ${esc(fmtAgo(v.created_at))}</span>${v.finished_at && !String(v.finished_at).startsWith('0001') ? `<span class="muted">ended ${esc(fmtAgo(v.finished_at))}</span>` : ''}</div>
   </div>`;
@@ -1499,15 +1646,16 @@ async function transferAction(a, act) {
     // so the confirmation shows the exact paths the copy will use.
     // Paths as picked or typed, never trimmed: a folder whose name starts
     // or ends with a space is a different folder without it.
-    const src = boxById(d.box), dst = boxById(Number(d.dst_box)), name = d.dst_name;
-    d.err = !d.src.trim() ? 'choose the folder to copy' : !dst ? 'choose the destination box' : pfmView.newFolderError(name);
+    const src = boxById(d.box), dst = boxById(Number(d.dst_box)), name = d.dst_name, mode = pfmView.transferMode(d.dst_mode), move = d.move === true;
+    d.err = !d.src.trim() ? 'choose the folder to copy' : !dst ? 'choose the destination box' : pfmView.moveError(move, mode) || (mode === 'new' ? pfmView.newFolderError(name) : '');
     if (d.err) { render(); return; }
     d.busy = true; d.picker = null; render();
     try {
       const [sl, dl] = await Promise.all([listDirs(src.id, Number(act.dataset.rev), d.src), listDirs(dst.id, d.dst_rev, d.dst_parent)]);
       if (S.xferDraft !== d) return;
       if (!sl.rel) throw new Error('choose a folder inside the home, not the whole home');
-      d.confirm = pfmView.transferConfirmation(src, sl, dst, dl, name);
+      if (mode !== 'new' && !dl.rel) throw new Error('choose a folder inside the destination\'s home to copy into, not the whole home');
+      d.confirm = pfmView.transferConfirmation(src, sl, dst, dl, name, mode, move);
     } catch (e) { d.err = e.message; }
     finally { d.busy = false; render(); }
     return;
@@ -1524,7 +1672,7 @@ async function transferAction(a, act) {
       S.xferDraft = pfmView.draftAfterStart(S.xferDraft, d, blankXferDraft(d.box));
     } catch (e) {
       d.busy = false; d.confirm = null; d.err = e.message; // on the draft that started, wherever it is now
-      if (S.xferDraft === d) render(); else toast(`copy not started: ${e.message}`, 'bad');
+      if (S.xferDraft === d) render(); else toast(`${c.move ? 'move' : 'copy'} not started: ${e.message}`, 'bad');
       return;
     }
     void loadTransfers();
@@ -1534,6 +1682,7 @@ async function transferAction(a, act) {
   const id = encodeURIComponent(act.dataset.id);
   if (a === 'xfer:cancel') { await api('POST', boxURL(act.dataset, `transfers/${id}/cancel`)); toast('cancel requested; the card shows when it stops', 'ok'); }
   else if (a === 'xfer:cleanup') { await api('POST', boxURL(act.dataset, `transfers/${id}/cleanup`)); toast('cleanup done', 'ok'); }
+  else if (a === 'xfer:revoke') { await api('POST', boxURL(act.dataset, `transfers/${id}/revoke-key`)); toast('destination key revoked', 'ok'); }
   else if (a === 'xfer:dismiss') { await api('POST', `${BASE}/api/transfers/${id}/dismiss${act.dataset.force ? '?force=1' : ''}`); }
   void loadTransfers();
 }
@@ -1610,7 +1759,8 @@ function liveTrendPanel(b) {
 /* ----- add / edit ----- */
 function blankForm() {
   return { name: '', host: '', port: 22, user: '', auth_method: '', key_path: '', password: '', type: 'seedbox', plan: '', datacenter: '', renewal: '',
-    qbt_enabled: true, qbt_port: 0, qbt_user: '', qbt_pass: '', qbt_start_cmd: '', rt_enabled: false, rt_scgi: '', docker_enabled: false, du_enabled: true, enabled: true, host_key: '' };
+    qbt_enabled: true, qbt_port: 0, qbt_user: '', qbt_pass: '', qbt_start_cmd: '', rt_enabled: false, rt_scgi: '', docker_enabled: false, du_enabled: true, enabled: true, host_key: '',
+    io_weight: 0, cpu_weight: 0 };
 }
 function resetAdd() { S.add = { mode: 'add', step: 1, form: blankForm(), errors: {}, detect: null, busy: false, editId: null, service: null }; }
 async function startEdit(id) {
@@ -1710,6 +1860,7 @@ function addStep1(A, f, E, edit, back) {
         <label class="f">renewal date<input data-f="renewal" type="date" value="${esc(f.renewal)}"></label>
       </div>
       ${addServiceHint(A.service)}
+      ${addTierFields(f)}
       <details class="adv" ${edit ? 'open' : ''}><summary>torrent clients, Docker and measurement options</summary><div>
         ${addQbtFields(f, edit)}
         ${addRtFields(f)}
@@ -1726,6 +1877,17 @@ function addStep1(A, f, E, edit, back) {
 /* step 2: the detect log */
 function addDetectLog(steps, mark) {
   return steps.map((s) => `<div><span class="mk ${s.status === 'run' ? 'pulse' : ''}" style="color:${mark[s.status]?.[1]}">${mark[s.status]?.[0] || '·'}</span><span style="color:${s.status === 'fail' ? 'var(--bad)' : s.status === 'info' ? 'var(--muted)' : 'var(--text)'}">${esc(s.text)}</span></div>`).join('');
+}
+// addTierFields: the plan's I/O and CPU priority weights, typed in when the
+// plan page does not list the plan (older plans) or to override it.
+function addTierFields(f) {
+  const t = S.add.mode === 'edit' ? boxById(S.add.editId)?.tiers : null;
+  const ph = (w, tier) => (w ? `${tier} (${w}) from the plan page` : 'from the plan page');
+  return `<div class="f3">
+        <label class="f">I/O priority <span class="hint">(weight, optional)</span><input data-f="io_weight" type="number" min="0" max="10000" value="${Number(f.io_weight) || ''}" placeholder="${esc(ph(t?.io_source === 'catalogue' ? t.io_weight : 0, t?.io_tier))}"></label>
+        <label class="f">CPU priority <span class="hint">(weight, optional)</span><input data-f="cpu_weight" type="number" min="0" max="10000" value="${Number(f.cpu_weight) || ''}" placeholder="${esc(ph(t?.cpu_source === 'catalogue' ? t.cpu_weight : 0, t?.cpu_tier))}"></label>
+        <div class="hint" style="align-self:end">The weights behind the Archive / Standard / Performance / High tiers (1–10000, as printed on <a href="https://pulsedmedia.com/eternal-vainamoinen.php" target="_blank" rel="noopener">the plan page ↗</a>). Blank: taken from that page for the plan name above or the matched service's product.</div>
+      </div>`;
 }
 // addServiceHint explains why plan and renewal are left blank when the box is
 // matched to a Pulsed Media service: the API values stay live, a typed value
@@ -1799,6 +1961,7 @@ function validateForm(f) {
 function payload(f) {
   const p = { ...f };
   p.port = Number(p.port) || 22; p.qbt_port = Number(p.qbt_port) || 0;
+  p.io_weight = Number(p.io_weight) || 0; p.cpu_weight = Number(p.cpu_weight) || 0;
   p.host = p.host.trim(); p.user = p.user.trim(); p.rt_scgi = (p.rt_scgi || '').trim();
   if (p.auth_method === 'key' || p.auth_method === 'agent') p.password = ''; // typed before switching auth: not used, not stored
   return p;
@@ -1908,29 +2071,56 @@ function viewSettings() {
       <label class="row">API key<input data-s="pm_api_key" type="password" autocomplete="off" value="${esc(s.pm_api_key || '')}" placeholder="${s.clear_pm_api_key ? 'will be removed on save' : S.settings.has_pm_api_key ? '•••••••• (stored)' : 'paste key'}"></label>
       <div class="hint">Read-only customer API key from the client area (<a href="https://pulsedmedia.com/clients/index.php?m=pmapi" target="_blank" rel="noopener">?m=pmapi ↗</a>). Fills in plan names, prices and renewal dates for boxes whose host or username matches a service. Stored in the local database; leave blank to keep the current key.${S.settings.has_pm_api_key && !s.clear_pm_api_key ? ` <button class="small ghost" data-act="settings:clear-key">remove key</button>` : ''}</div>
     </div>
+    <div class="panel"><div class="tile-label">plan priorities (I/O and CPU)</div>
+      <div class="hint">Each Pulsed Media plan has an I/O priority and a CPU priority: a weight on systemd's scale that decides the box's share of the disk or the processor when the host is busy (Archive below 100, Standard from 100, Performance from 500, High from 1000). The customer API does not report them; the public <a href="https://pulsedmedia.com/eternal-vainamoinen.php" target="_blank" rel="noopener">plan page ↗</a> prints them for every plan on sale, so the dashboard reads that page and matches its listings to each box's plan name (the plan typed on the box, else the product the API matched). <b>What leaves this dashboard:</b> one request for that public page, carrying nothing about your account, when you press the button below, and on its own, only while an API key is set, when a box's product is missing from the last read (once per product, automatic reads at least an hour apart). Plans no longer sold are not on the page: type their weights into the box's edit form instead.</div>
+      ${viewPlans()}
+    </div>
     <div class="panel"><div class="tile-label">pmdb.fyi hardware catalogue</div>
-      <label class="check"><input type="checkbox" data-s="pmdb_enabled" ${s.pmdb_enabled ? 'checked' : ''}> submit the hosts my boxes run on to the community hardware catalogue when they are missing from it</label>
-      <label class="row">upload key<input data-s="pmdb_upload_key" type="password" autocomplete="off" value="${esc(s.pmdb_upload_key || '')}" placeholder="${s.clear_pmdb_upload_key ? 'will be removed on save' : S.settings.has_pmdb_upload_key ? '•••••••• (stored)' : 'paste key'}"></label>
-      <div class="hint"><a href="https://pmdb.fyi" target="_blank" rel="noopener">pmdb.fyi ↗</a> is a community-run, public table of Pulsed Media host hardware (<a href="https://github.com/schmintendo/pmdb" target="_blank" rel="noopener">source ↗</a>); the upload key is a shared passphrase handed out by its maintainers. <b>What leaves this dashboard when enabled:</b> a request for the public list, and for each host not in it, one submission with the key carrying the host's hostname, CPU model, core count, nominal clock, RAM, swap, home filesystem size and whether an Intel GPU is present. Nothing about your account, username, usage or torrents is sent, and an existing row is never replaced; as with any web request, the service sees your IP address and the client name (pmss-fleet-manager). Checked after each box's quarter-hourly inventory and every six hours. Stored in the local database; leave the key blank to keep the current one, and removing it switches submission off.${S.settings.has_pmdb_upload_key && !s.clear_pmdb_upload_key ? ` <button class="small ghost" data-act="settings:clear-pmdb-key">remove key</button>` : ''}</div>
+      <label class="check"><input type="checkbox" data-s="pmdb_enabled" ${s.pmdb_enabled ? 'checked' : ''}> submit the hosts my boxes run on to the community hardware catalogue and keep their rows current</label>
+      <label class="row">submission identifier<input data-s="pmdb_username" maxlength="64" autocomplete="off" value="${esc(s.pmdb_username || '')}" placeholder="a nickname, reused for every submission"></label>
+      <div class="hint"><a href="https://pmdb.fyi" target="_blank" rel="noopener">pmdb.fyi ↗</a> is a community-run, public table of Pulsed Media host hardware (<a href="https://github.com/schmintendo/pmdb" target="_blank" rel="noopener">source ↗</a>). Submissions need no key, only an identifier: a nickname of your choosing that links your submissions together (a label, not a login; the catalogue's current public API and pages leave it out). Use the same one you use when uploading by hand. Changing it later makes a second contributor entry rather than renaming the old one, so contributor and plan counts can double. <b>What leaves this dashboard when enabled:</b> a request for the public list, now and then the catalogue's plan list and one host's public page, and for each host a submission carrying the identifier, the host's hostname, CPU model, core count, clock, RAM, swap, storage (the last two measured the way yabs.sh does, so they agree with YABS uploads), whether it is a KVM guest, its distribution, kernel and architecture, the plan name of your box on it (only when it matches a plan the catalogue knows) and the number of user accounts on the host. Nothing about your usage, torrents, client or SSH setup is sent; as with any web request, the service sees your IP address and the client name (pmss-fleet-manager). The catalogue keeps one row per host that every contributor's submission replaces: the dashboard sends the fullest row it can and, where it lacks a value, reads the catalogue's current row first and repeats that value, or skips the host when it cannot, so a known value is not erased (best effort: another contributor can post between its read and its write). A host is resubmitted when these facts change, after 30 days, or when the identifier changes; at most 25 submissions every ten minutes. Checked after each box's quarter-hourly inventory and every six hours.</div>
       ${viewPMDB()}
     </div>
     <div class="form-foot" style="justify-content:flex-start"><button class="primary" data-act="settings:save">save settings</button></div>
     <div class="panel"><div class="tile-label">about &amp; licensing</div>
-      <div class="row"><span>version</span><span>${esc(S.version || 'dev')}${S.monitorOnly ? ' · <span class="muted" title="started with -monitor-only: torrent, client, discovery, container and transfer actions are refused; monitoring runs as usual">monitor-only</span>' : ''}</span></div>
+      <div class="row"><span>version</span><span>${esc(S.version || 'dev')}${S.monitorOnly ? ' · <span class="muted" title="started with -monitor-only: torrent, client, discovery, container, transfer and password actions are refused; monitoring runs as usual">monitor-only</span>' : ''}</span></div>
       <div class="hint">pmss-fleet-manager is free software under the GNU Affero General Public License v3 or later. Because you are using it over a network, you are entitled to its source code.</div>
       <div class="row" style="justify-content:flex-start;gap:16px"><a href="${esc(BASE)}/license" target="_blank" rel="noopener">license ↗</a><a href="${esc(BASE)}/third-party-licenses" target="_blank" rel="noopener">third-party notices ↗</a><a href="${esc(S.sourceUrl || BASE + '/source')}" target="_blank" rel="noopener">source code ↗</a></div>
     </div>
   </div>
   ${viewServices()}`;
 }
+// viewPlans shows when the plan page was last read and what it listed,
+// marking the listings the fleet's boxes resolve to.
+function viewPlans() {
+  const v = S.plans;
+  if (!v) return '';
+  const status = v.error ? `<span class="bad">${esc(v.error)}</span>` : v.fetched_at ? `read ${fmtAgo(v.fetched_at)} · ${v.plans.length} listings` : 'not read yet';
+  const used = new Set(S.boxes.map((b) => b.tiers?.product).filter(Boolean));
+  const rows = v.plans.map((p) => `<div class="trow${used.has(p.name) ? '' : ' muted'}"><span class="ellip" title="${esc(p.name)}">${esc(p.name)}${used.has(p.name) ? ' <span class="ok" title="a box in the fleet has this plan">●</span>' : ''}</span><span>${esc(tierText(p.io_weight, p.io_tier))}</span><span>${esc(tierText(p.cpu_weight, p.cpu_tier))}</span><span class="num">${p.cores || '—'}</span></div>`).join('');
+  return `<div class="row" style="margin-top:8px"><span class="muted">${status}</span><button class="small ghost" data-act="settings:plans-sync">read plan page now</button></div>
+    ${rows ? `<details class="adv"><summary>${v.plans.length} listings</summary><div class="table plans-table"><div class="trow head"><span>plan</span><span>I/O priority</span><span>CPU priority</span><span>cores</span></div>${rows}</div></details>` : ''}`;
+}
 // viewPMDB lists each distinct host and its standing with the catalogue,
 // below the settings that enable the integration.
 function viewPMDB() {
   const v = S.pmdb;
   if (!v?.enabled) return '';
-  const label = { listed: 'in the catalogue', submitted: 'submitted', pending: 'not listed, submission pending', error: 'submission failed' };
-  const rows = v.hosts.map((h) => `<div class="row"><span>${esc(h.hostname)}${h.box_ids.length > 1 ? ` <span class="muted">· ${h.box_ids.length} boxes</span>` : ''}</span><span class="${h.status === 'error' ? 'bad' : 'muted'}" title="${esc(h.detail || '')}">${label[h.status] || esc(h.status)}${h.detail ? `: ${esc(h.detail)}` : ''}</span></div>`).join('');
-  const status = v.error ? `<span class="bad">${esc(v.error)}</span>` : v.checked_at ? `checked ${fmtAgo(v.checked_at)}` : v.configured ? 'not checked yet' : 'save an upload key to start';
+  const rows = v.hosts.map((h) => {
+    const link = `<a href="https://pmdb.fyi/nodes/${encodeURIComponent(h.hostname)}" target="_blank" rel="noopener">${esc(h.hostname)} ↗</a>`;
+    const boxes = h.box_ids.length > 1 ? ` <span class="muted">· ${h.box_ids.length} boxes</span>` : '';
+    let standing, cls = 'muted';
+    if (h.status === 'submitted') {
+      standing = `submitted ${fmtAgo(h.submitted_at)}`;
+      if (v.checked_at) standing += h.listed ? ' · in the catalogue' : ' · not in the public list yet';
+      if (h.plan) standing += ` · plan ${esc(h.plan)}`;
+      if (h.detail) standing += ` · ${esc(h.detail)}`;
+    } else if (h.status === 'pending') standing = `will be submitted: ${esc(h.detail || 'not checked yet')}`;
+    else if (h.status === 'error') { standing = `submission failed: ${esc(h.detail)}`; cls = 'bad'; }
+    else standing = `skipped: ${esc(h.detail)}`;
+    return `<div class="row"><span>${link}${boxes}</span><span class="${cls}" title="${esc(h.detail || '')}">${standing}</span></div>`;
+  }).join('');
+  const status = v.error ? `<span class="bad">${esc(v.error)}</span>` : v.checked_at ? `checked ${fmtAgo(v.checked_at)}` : v.configured ? 'not checked yet' : 'save a submission identifier to start';
   return `<div class="row" style="margin-top:8px"><span class="muted">${status}</span>${v.configured ? '<button class="small ghost" data-act="settings:pmdb-sync">check now</button>' : ''}</div>${rows || (v.configured ? '<div class="hint">No host has reported its inventory yet.</div>' : '')}`;
 }
 function viewServices() {
@@ -2030,6 +2220,51 @@ async function boxAction(a) {
   else if (a === 'du') { const id = S.selId; await api('POST', `${BASE}/api/boxes/${id}/du`); toast('measuring directories at low priority…'); if (S.detail && S.detail.id === id) { S.detail.dirs.running = true; render(); } }
   else if (a === 'remove') { S.removingId = S.selId; await api('DELETE', `${BASE}/api/boxes/${S.selId}`); toast('box removed'); await loadState(); go('/fleet'); }
 }
+// The password panel: open reads whether an SSH password is saved (the
+// current-password field may then stay blank); submit checks the form the
+// way the server will, asks once, and shows what happened to each place.
+async function passwordAction(a, act) {
+  if (a === 'pw:open') {
+    const id = S.selId;
+    if (S.pw?.box === id) return;
+    S.pw = blankPw(id);
+    render();
+    try {
+      const d = await api('GET', `${BASE}/api/boxes/${id}`);
+      if (S.pw?.box === id) { S.pw.saved = !!d.box.has_password; render(); }
+    } catch { /* the hint stays out; the server still uses a saved password */ }
+    return;
+  }
+  const d = S.pw;
+  if (!d) return;
+  if (a === 'pw:close') { S.pw = null; render(); }
+  else if (a === 'pw:show') { d.show = !d.show; render(); }
+  else if (a === 'pw:generate') {
+    d.neu = pfmView.genPassword((n) => window.crypto.getRandomValues(new Uint8Array(n)));
+    d.show = true; d.err = ''; // shown, so it can be copied to a password manager before it is set
+    render();
+  }
+  else if (a === 'pw:submit') {
+    const b = boxById(d.box);
+    d.err = pfmView.passwordFormError(d);
+    if (d.err) { render(); return; }
+    const places = ['account', 'web', 'qbt'].filter((k) => d.t[k]).map((k) => ({ account: 'the Linux account', web: 'the web panel', qbt: 'the qBittorrent WebUI' })[k]).join(', ');
+    if (!confirm(`Change the password of ${b?.user} on ${b?.name} for ${places}? Make sure the new password is saved somewhere first: it is not shown again.`)) return;
+    d.busy = true; d.result = null;
+    render();
+    try {
+      const r = await api('POST', boxURL(act.dataset, 'password'), pfmView.passwordRequest(d));
+      if (S.pw === d) S.pw = { ...pfmView.draftAfterPassword(d, r), busy: false };
+      const bad = r.warning || r.steps.some((s) => s.status === 'failed' || s.status === 'unknown');
+      toast(bad ? 'password: not everything changed, see the panel' : 'password changed', bad ? 'bad' : 'ok');
+    } catch (err) {
+      d.err = err.message;
+    }
+    d.busy = false;
+    if (S.pw && (S.view !== 'box' || S.pw.box !== S.selId)) S.pw = null; // the page was left while it ran
+    render();
+  }
+}
 // The box and revision a control was drawn from (see pfmView.boxRef).
 function boxRef(b) { return pfmView.boxRef(b); }
 function boxURL(ref, path) { return BASE + pfmView.boxPath(ref, path); }
@@ -2128,7 +2363,7 @@ async function settingsAction(a) {
     // whose settings event has not reached this tab yet.
     const d = settingsPatch(S.settingsDraft, S.settingsTouched);
     const keyChanged = !!(d.pm_api_key || d.clear_pm_api_key);
-    const pmdbChanged = 'pmdb_enabled' in d || !!(d.pmdb_upload_key || d.clear_pmdb_upload_key);
+    const pmdbChanged = 'pmdb_enabled' in d || 'pmdb_username' in d;
     const saved = await api('PUT', BASE + '/api/settings', d);
     stateSeq++; // a state load started before the save must not put the old values back
     S.settings = saved; S.settingsDraft = settingsDraftOf(S.settings); S.settingsTouched = {}; applyTheme(S.settings.theme); S.fleetViewTouched = false; S.fleetView = S.settings.fleet_view; toast('settings saved', 'ok'); render();
@@ -2136,7 +2371,15 @@ async function settingsAction(a) {
     if (pmdbChanged) void loadPMDB(); // the first check runs a few seconds later and announces itself with a pmdb event
   }
   else if (a === 'settings:clear-key') { S.settingsDraft.clear_pm_api_key = true; S.settingsDraft.pm_api_key = ''; S.settingsTouched.clear_pm_api_key = true; render(); }
-  else if (a === 'settings:clear-pmdb-key') { S.settingsDraft.clear_pmdb_upload_key = true; S.settingsDraft.pmdb_upload_key = ''; S.settingsTouched.clear_pmdb_upload_key = true; render(); }
+  else if (a === 'settings:plans-sync') {
+    toast('reading the plan page…');
+    let v;
+    try { v = await api('POST', BASE + '/api/plans/sync'); } catch (e) { toast(e.message, 'bad'); return; }
+    plansSeq++; S.plans = v;
+    await loadState(); // the boxes' tiers follow the fresh read
+    if (S.view === 'box' && S.selId) await loadDetail(S.selId);
+    toast(`plan page read: ${v.plans.length} listings`, 'ok'); render();
+  }
   else if (a === 'settings:pmdb-sync') { toast('checking pmdb.fyi…'); const v = await api('POST', BASE + '/api/pmdb/sync'); pmdbSeq++; S.pmdb = v; toast(v.error ? v.error : `checked ${v.hosts.length} hosts`, v.error ? 'bad' : 'ok'); render(); }
 }
 // settingsPatch is the settings save body: the touched fields, numbers as
@@ -2148,8 +2391,6 @@ function settingsPatch(draft, touched) {
   for (const k of ['poll_interval_sec', 'disk_threshold_pct', 'traffic_threshold_pct', 'renewal_warn_days', 'du_interval_hours', 'card_min_px']) if (k in d) d[k] = Number(d[k]);
   if (draft.pm_api_key) { d.pm_api_key = draft.pm_api_key; delete d.clear_pm_api_key; }
   else { delete d.pm_api_key; if (draft.clear_pm_api_key) d.clear_pm_api_key = true; else delete d.clear_pm_api_key; }
-  if (draft.pmdb_upload_key) { d.pmdb_upload_key = draft.pmdb_upload_key; delete d.clear_pmdb_upload_key; }
-  else { delete d.pmdb_upload_key; if (draft.clear_pmdb_upload_key) d.clear_pmdb_upload_key = true; else delete d.clear_pmdb_upload_key; }
   if ('pmdb_enabled' in d) d.pmdb_enabled = !!d.pmdb_enabled;
   return d;
 }
@@ -2187,6 +2428,7 @@ async function runAction(a, act) {
   else if (a === 'app:watch') await appWatchAction(act);
   else if (a.startsWith('log:')) await logAction(a, act);
   else if (a.startsWith('xfer:')) await transferAction(a, act);
+  else if (a.startsWith('pw:')) await passwordAction(a, act);
   else if (a === 'ack' || a === 'ack-all' || a === 'alert:dismiss' || a === 'alerts:clear-resolved') await alertsAction(a, act);
   else if (a.startsWith('settings:')) await settingsAction(a);
   else if (a.startsWith('svc:')) await servicesAction(a, act);
@@ -2204,16 +2446,24 @@ document.addEventListener('change', (e) => {
   if (fi && S.torAdd) { S.torAdd.files = [...fi.files]; render(); }
 });
 document.addEventListener('input', (e) => {
+  const pw = e.target.closest('[data-pw]');
+  if (pw && S.pw) {
+    const k = pw.dataset.pw;
+    if (k.startsWith('t_')) { S.pw.t[k.slice(2)] = pw.checked; S.pw.err = ''; render(); } // the current-password field follows the account tick
+    else S.pw[k] = pw.value;
+    return;
+  }
   const xf = e.target.closest('[data-xf]');
   if (xf && S.xferDraft) {
     const d = S.xferDraft;
-    d[xf.dataset.xf] = xf.value; d.err = '';
+    d[xf.dataset.xf] = xf.type === 'checkbox' ? xf.checked : xf.value; d.err = '';
     if (xf.dataset.xf === 'dst_box') {
       // The record the operator chose; a folder from another box means nothing here.
       d.dst_rev = boxById(Number(xf.value))?.box_rev || 0; d.dst_parent = '';
       if (d.picker?.side === 'dst') d.picker = null;
       render(); // the free-space hint and the browse button follow the chosen box
     }
+    if (xf.dataset.xf === 'dst_mode' || xf.dataset.xf === 'move') render(); // the name field shows for a new folder only; the button names the action
     return;
   }
   const ta = e.target.closest('[data-ta]');
@@ -2242,7 +2492,6 @@ document.addEventListener('input', (e) => {
   if (s && S.settingsDraft) {
     S.settingsDraft[s.dataset.s] = s.type === 'checkbox' ? s.checked : s.value; S.settingsTouched[s.dataset.s] = true;
     if (s.dataset.s === 'pm_api_key' && s.value) S.settingsDraft.clear_pm_api_key = false; // a key typed after "remove" replaces instead
-    if (s.dataset.s === 'pmdb_upload_key' && s.value) S.settingsDraft.clear_pmdb_upload_key = false;
     return;
   }
   const fl = e.target.closest('[data-filter]');

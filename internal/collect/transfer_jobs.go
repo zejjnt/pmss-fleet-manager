@@ -16,7 +16,8 @@
 
 package collect
 
-// The dashboard's side of a box-to-box copy (the box side is transfer.go):
+// The dashboard's side of a box-to-box copy or move (the box side is
+// transfer.go):
 // setup, the status loop, cancel, cleanup and dismiss. A job only ever
 // acts on a box whose current record still has the endpoint and pinned
 // host key saved when the job started. Completion comes from the runner's
@@ -88,18 +89,27 @@ type TransferProgress struct {
 // TransferView is a transfer for the UI.
 type TransferView struct {
 	store.Transfer
-	SrcName   string            `json:"src_name"`
-	DstName   string            `json:"dst_name"`
-	Cleanup   []string          `json:"cleanup,omitempty"` // owed, in words
-	Blocked   string            `json:"blocked,omitempty"` // why the job will not act on a box
-	SrcLost   bool              `json:"source_lost"`       // unfinished, and its source can no longer be reached as saved
-	LastSeen  time.Time         `json:"last_seen"`
-	StatusErr string            `json:"status_error,omitempty"`
-	Scanning  bool              `json:"scanning"`
-	Progress  *TransferProgress `json:"progress,omitempty"`
-	Skipped   int               `json:"skipped"`
-	ErrCount  int               `json:"error_count"`
-	Errors    string            `json:"errors,omitempty"`
+	SrcName string   `json:"src_name"`
+	DstName string   `json:"dst_name"`
+	Cleanup []string `json:"cleanup,omitempty"` // owed, in words
+	Blocked string   `json:"blocked,omitempty"` // why the job will not act on a box
+	SrcLost bool     `json:"source_lost"`       // unfinished, and its source can no longer be reached as saved
+	// SrcUnreadable: unfinished, and the source has not answered a status
+	// read for xferStale (see xferUnreadable). KeyRevocable: the job's
+	// key line on the destination can be removed from here although the
+	// job is not over (its source unreadable or lost).
+	SrcUnreadable bool              `json:"source_unreadable"`
+	KeyRevocable  bool              `json:"key_revocable"`
+	LastSeen      time.Time         `json:"last_seen"`
+	StatusErr     string            `json:"status_error,omitempty"`
+	Scanning      bool              `json:"scanning"`
+	Progress      *TransferProgress `json:"progress,omitempty"`
+	Skipped       int               `json:"skipped"`
+	Kept          int               `json:"kept"`      // existing files kept (mode keep)
+	Conflicts     int               `json:"conflicts"` // file-vs-directory name conflicts skipped (mode keep)
+	ErrCount      int               `json:"error_count"`
+	Errors        string            `json:"errors,omitempty"`
+	Stage         string            `json:"stage,omitempty"` // "remove" while a move removes its source (the outcome is the row's MoveState)
 }
 
 // TransferRequest starts a copy from the box the route names.
@@ -108,15 +118,19 @@ type TransferRequest struct {
 	DstRev  int64  `json:"dst_rev"`
 	SrcPath string `json:"src_path"`
 	DstPath string `json:"dst_path"`
+	DstMode string `json:"dst_mode"` // "" or new, keep, replace (see xferMode*)
+	Move    bool   `json:"move"`     // remove the source folder after a clean copy (not with mode keep)
 }
 
 // xferLive is one status read of a job on its source.
 type xferLive struct {
 	noJob, started, pidFile, alive bool
 	rc                             string
-	skipped, errCount              int
+	skipped, kept, conflicts       int
+	errCount                       int
 	progress                       string
 	errors                         string
+	stage, move, removeErr         string // a move's removal: its stage marker, outcome and first error
 }
 
 func parseXferStatus(s string) xferLive {
@@ -136,10 +150,20 @@ func parseXferStatus(s string) xferLive {
 			l.rc = strings.TrimSpace(ln[3:])
 		case strings.HasPrefix(ln, "skipped="):
 			l.skipped, _ = strconv.Atoi(strings.TrimSpace(ln[8:]))
+		case strings.HasPrefix(ln, "kept="):
+			l.kept, _ = strconv.Atoi(strings.TrimSpace(ln[5:]))
+		case strings.HasPrefix(ln, "conflicts="):
+			l.conflicts, _ = strconv.Atoi(strings.TrimSpace(ln[10:]))
 		case strings.HasPrefix(ln, "errors.count="):
 			l.errCount, _ = strconv.Atoi(strings.TrimSpace(ln[13:]))
 		case strings.HasPrefix(ln, "progress="):
 			l.progress = strings.TrimSpace(ln[9:])
+		case strings.HasPrefix(ln, "stage="):
+			l.stage = strings.TrimSpace(ln[6:])
+		case strings.HasPrefix(ln, "move="):
+			l.move = strings.TrimSpace(ln[5:])
+		case strings.HasPrefix(ln, "remove_err="):
+			l.removeErr = strings.TrimSpace(ln[11:])
 		case ln == "--errors":
 			l.errors = strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
 			return l
@@ -194,8 +218,10 @@ func xferDecide(phase string, l xferLive, cancelAsked bool) string {
 
 // xferResult words a final outcome. rsync's codes: 23 some files not
 // transferred, 24 source files vanished, 11/12 file or stream I/O (out of
-// space shows up as 11 or 12 with ENOSPC/EDQUOT text).
-func xferResult(phase string, l xferLive) string {
+// space shows up as 11 or 12 with ENOSPC/EDQUOT text). For a move, only
+// exit code 0 removed anything; every other outcome says the source is
+// still there.
+func xferResult(phase string, l xferLive, move bool) string {
 	first := ""
 	if l.errors != "" {
 		first = strings.SplitN(l.errors, "\n", 2)[0]
@@ -204,9 +230,19 @@ func xferResult(phase string, l xferLive) string {
 	if l.skipped > 0 {
 		skipped = fmt.Sprintf("; %d symlinks or special files skipped", l.skipped)
 	}
+	if l.kept > 0 {
+		skipped += fmt.Sprintf("; %d existing files kept", l.kept)
+	}
+	if l.conflicts > 0 {
+		skipped += fmt.Sprintf("; %d name conflicts (a file against a folder) skipped", l.conflicts)
+	}
 	copied := ""
 	if p := parseProgress(l.progress); p != nil {
 		copied = fmt.Sprintf(" %s in %d files", fmtBytesShort(p.Bytes), p.Files)
+	}
+	kept := ""
+	if move {
+		kept = "; the source was left in place"
 	}
 	var s string
 	switch {
@@ -214,14 +250,20 @@ func xferResult(phase string, l xferLive) string {
 		s = "interrupted: the job directory on the source is gone"
 	case phase == xferInterrupted && !l.started:
 		s = "not started: the runner never started on the source"
+	case phase == xferInterrupted && move && l.stage == "remove":
+		// The copy had ended clean and the removal was under way: part
+		// of the source may be gone, every file of it on the destination.
+		return clip("interrupted while removing the source: the copy completed, the removal ended without a result (box rebooted or the process was killed?); check the source folder;"+copied, 4096)
 	case phase == xferInterrupted:
 		s = "interrupted: the runner ended without a result (box rebooted or the process was killed?)"
+	case l.rc == "0" && move:
+		return clip(xferMoveResult(l)+copied+skipped, 4096)
 	case l.rc == "0":
 		return "copied" + copied + skipped
 	case l.rc == "24":
-		return "completed with warnings: some source files vanished during the copy;" + copied + skipped
+		return "completed with warnings: some source files vanished during the copy;" + copied + skipped + kept
 	case l.rc == "cancelled":
-		return "cancelled" // rsync's own "received SIGTERM" line adds nothing
+		return "cancelled" + kept // rsync's own "received SIGTERM" line adds nothing
 	case l.rc == "23":
 		s = "partial: some files could not be transferred"
 	case (l.rc == "11" || l.rc == "12") && noSpaceRe.MatchString(l.errors):
@@ -229,10 +271,35 @@ func xferResult(phase string, l xferLive) string {
 	default:
 		s = "rsync exited with code " + l.rc
 	}
+	s += skipped + kept
 	if first != "" {
 		s += " — " + first
 	}
 	return clip(s, 4096)
+}
+
+// xferMoveResult words a move whose copy ended clean, from the removal's
+// outcome: moved outright, moved with entries left in the source (which
+// then still exists), or, when the runner recorded no outcome, copied
+// only.
+func xferMoveResult(l xferLive) string {
+	n, isLeft := strings.CutPrefix(l.move, "left ")
+	switch {
+	case l.move == "moved":
+		return "moved: copied and the source folder removed;"
+	case isLeft && n == "0":
+		return "moved: copied; the source folder is empty but could not be removed" + xferRemoveErr(l) + ";"
+	case isLeft:
+		return "moved: copied; " + n + " entries left in the source folder (symlinks and special files, which are never copied; files changed since the copy started; or entries that could not be removed)" + xferRemoveErr(l) + ";"
+	}
+	return "copied, but not moved: the runner recorded no removal outcome; the source was left as it is;"
+}
+
+func xferRemoveErr(l xferLive) string {
+	if l.removeErr == "" {
+		return ""
+	}
+	return " — " + clip(l.removeErr, 300)
 }
 
 func fmtBytesShort(n int64) string {
@@ -254,6 +321,30 @@ func xferFinal(phase string) bool {
 
 func xferActive(phase string) bool {
 	return phase == xferPreparing || phase == xferRunning || phase == xferUnconfirmed
+}
+
+// xferStale is how long a running or unconfirmed job's status may go
+// unread, its source not answering, before the dashboard offers the two
+// recoveries that need no source: removing the job's key line from the
+// destination, and stopping the job's tracking. Before, such a job could
+// be closed only by editing or deleting the source box record, and its key
+// line was never removed (2026-11 audits).
+const xferStale = 3 * time.Minute
+
+// xferUnreadable reports whether an active job's source has stopped
+// answering: the last status read failed, and the last one that succeeded
+// (or, with none since the dashboard started, the job's creation) is more
+// than xferStale ago. A failed read proves nothing about the copy, which
+// may well still be running; this only says the dashboard cannot tell.
+func xferUnreadable(t store.Transfer, seen time.Time, statusErr string, now time.Time) bool {
+	if t.Phase != xferRunning && t.Phase != xferUnconfirmed || statusErr == "" {
+		return false
+	}
+	last := seen
+	if last.IsZero() {
+		last = t.CreatedAt
+	}
+	return now.Sub(last) > xferStale
 }
 
 func cleanupWords(p int) []string {
@@ -413,7 +504,13 @@ func (m *Manager) xferApplyLocked(ctx context.Context, j *xferJob, l xferLive, c
 	prev := t
 	t.Phase = next
 	if xferFinal(next) {
-		t.RC, t.Result, t.FinishedAt = l.rc, xferResult(next, l), time.Now().UTC()
+		t.RC, t.Result, t.FinishedAt = l.rc, xferResult(next, l, t.Move), time.Now().UTC()
+		if t.Move {
+			// Stored with the result: the source job's cleanup deletes the
+			// runner's files, and a finished job is not read again (fred on
+			// PR 171).
+			t.MoveState = l.move
+		}
 	}
 	if err := m.xferSave(j, t); err != nil {
 		// Not stored: keep the old phase, and above all the source's rc,
@@ -437,62 +534,15 @@ func (m *Manager) xferApplyLocked(ctx context.Context, j *xferJob, l xferLive, c
 // deleted: nothing is left to show or to clean.
 func (m *Manager) xferCleanupLocked(ctx context.Context, j *xferJob) error {
 	t := m.xferSnapshot(j)
-	var errs []string
-	dst := func(bit int, run func(c context.Context, p *poller) (string, error)) {
-		if t.Pending&bit == 0 {
-			return
-		}
-		p, err := m.xferPoller(t.DstBoxID, t.DstEndp, t.DstHostKey)
-		if err == nil {
-			_, err = run(ctx, p)
-		}
-		if err != nil {
-			errs = append(errs, err.Error())
-			return
-		}
-		t.Pending &^= bit
-	}
-	// The source first: its cleanup refuses while the runner is alive, and
-	// then nothing else is touched (a live copy is a job to read or cancel,
-	// not to clean up after).
-	running := false
-	if t.Pending&store.TransferPendingSrcJob != 0 {
-		var err error
-		if running, err = m.xferCleanSource(ctx, t); err != nil {
-			errs = append(errs, err.Error())
-		} else {
-			t.Pending &^= store.TransferPendingSrcJob
-		}
-	}
-	if !running {
-		dst(store.TransferPendingDstKey, func(c context.Context, p *poller) (string, error) {
-			cli, err := p.conn(c)
-			if err != nil {
-				return "", err
-			}
-			return xferDstRemoveKey(c, cli, t.Token, t.PubKey)
-		})
-		dst(store.TransferPendingDstEmpty, func(c context.Context, p *poller) (string, error) {
-			cli, err := p.conn(c)
-			if err != nil {
-				return "", err
-			}
-			return xferDstRmdirEmpty(c, cli, t.Token, t.DstPath)
-		})
-	}
 	var err error
-	if len(errs) > 0 {
+	if errs := m.xferCleanupLegs(ctx, &t); len(errs) > 0 {
 		err = errors.New("cleanup not confirmed: " + strings.Join(errs, "; "))
 	}
 	if t.Phase == xferSetupFailed && t.Pending == 0 {
 		// Not cut by an expired setup deadline: the row must go now.
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		if m.st.DeleteTransfer(dctx, t.ID) == nil {
-			m.xferMu.Lock()
-			delete(m.xfers, t.ID)
-			m.xferMu.Unlock()
-			m.Publish(Event{Type: "transfers"})
+		if m.xferForget(dctx, t.ID) == nil {
 			return nil
 		}
 	}
@@ -501,6 +551,77 @@ func (m *Manager) xferCleanupLocked(ctx context.Context, j *xferJob) error {
 	}
 	m.xferNote(j, nil, err)
 	return err
+}
+
+// xferCleanupLegs runs the cleanup legs t still owes, clearing each bit
+// it confirmed, and returns what the others said. The source first: its
+// cleanup refuses while the runner is alive, and then nothing else is
+// touched (a live copy is a job to read or cancel, not to clean up after).
+func (m *Manager) xferCleanupLegs(ctx context.Context, t *store.Transfer) (errs []string) {
+	if t.Pending&store.TransferPendingSrcJob != 0 {
+		running, err := m.xferCleanSource(ctx, *t)
+		if err != nil {
+			errs = append(errs, err.Error())
+		} else {
+			t.Pending &^= store.TransferPendingSrcJob
+		}
+		if running {
+			return errs
+		}
+	}
+	for _, bit := range []int{store.TransferPendingDstKey, store.TransferPendingDstEmpty} {
+		if err := m.xferDstLeg(ctx, t, bit); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+	return errs
+}
+
+// xferDstLeg does one owed destination leg (bit: the key line, or the
+// empty directory) on a destination whose record still names the job's
+// machine, and clears the bit on success. Nothing to do when the bit is
+// not owed.
+func (m *Manager) xferDstLeg(ctx context.Context, t *store.Transfer, bit int) error {
+	if t.Pending&bit == 0 {
+		return nil
+	}
+	p, err := m.xferPoller(t.DstBoxID, t.DstEndp, t.DstHostKey)
+	if err != nil {
+		return err
+	}
+	cli, err := p.conn(ctx)
+	if err != nil {
+		return err
+	}
+	switch bit {
+	case store.TransferPendingDstKey:
+		_, err = xferDstRemoveKey(ctx, cli, t.Token, t.PubKey)
+	case store.TransferPendingDstEmpty:
+		_, err = xferDstRmdirEmpty(ctx, cli, t.Token, t.DstPath)
+	}
+	if err != nil {
+		return err
+	}
+	t.Pending &^= bit
+	return nil
+}
+
+// xferRevokeKeyLocked removes an active job's key line from the
+// destination (under op), the one recovery a job whose source stopped
+// answering can have without the source: a copy already connected keeps
+// its session, as the key's own expiry would have let it, but no new login
+// with the key is possible afterwards. The job stays in its phase, the
+// source box and the destination account stay reserved.
+func (m *Manager) xferRevokeKeyLocked(ctx context.Context, j *xferJob) error {
+	t := m.xferSnapshot(j)
+	if t.Pending&store.TransferPendingDstKey == 0 {
+		return fmt.Errorf("%w: no key line is owed on the destination", ErrTransferBusy)
+	}
+	if err := m.xferDstLeg(ctx, &t, store.TransferPendingDstKey); err != nil {
+		m.xferNote(j, nil, err)
+		return err
+	}
+	return m.xferSave(j, t) // publishes; the status note stays as it was, the source has not answered
 }
 
 // xferCleanSource removes the job directory on the source; running
@@ -555,6 +676,19 @@ func (m *Manager) StartTransfer(ctx context.Context, srcID int64, req TransferRe
 	if err := validXferPath(dstPath, true); err != nil {
 		return TransferView{}, fmt.Errorf("%w: destination: %v", ErrTransferInput, err)
 	}
+	mode := req.DstMode
+	switch mode {
+	case "", xferModeNew:
+		mode = xferModeNew
+	case xferModeKeep, xferModeReplace:
+	default:
+		return TransferView{}, fmt.Errorf("%w: unknown destination mode %q", ErrTransferInput, clip(mode, 40))
+	}
+	if req.Move && mode == xferModeKeep {
+		// A kept destination file may differ from the source's; removing
+		// the source would then discard the only copy of that version.
+		return TransferView{}, fmt.Errorf("%w: a move cannot keep the destination's files (a source file would be discarded for one that may differ); choose a new folder or replace", ErrTransferInput)
+	}
 	sKey, dKey := sp.hostKey(), dp.hostKey()
 	if sKey == "" || dKey == "" {
 		return TransferView{}, fmt.Errorf("%w: both boxes need a pinned host key (wait for their first poll)", ErrTransferInput)
@@ -565,14 +699,39 @@ func (m *Manager) StartTransfer(ctx context.Context, srcID int64, req TransferRe
 	}
 	t := store.Transfer{Token: token, SrcBoxID: srcID, SrcEndp: AuthEndpoint(sp.box), SrcHostKey: sKey,
 		DstBoxID: req.DstBox, DstEndp: AuthEndpoint(dp.box), DstHostKey: dKey,
-		SrcPath: src, DstPath: dstPath, Phase: xferPreparing, Pending: store.TransferPendingSrcJob}
-	// One active copy per source box, checked and recorded under one lock.
-	// The row exists before anything changes on a box.
+		SrcPath: src, DstPath: dstPath, DstMode: mode, Move: req.Move, Phase: xferPreparing, Pending: store.TransferPendingSrcJob}
+	// One active copy per source box and per destination account (an
+	// existing directory is not claimed, so two copies into one place
+	// are refused here), checked and recorded under one lock. The row
+	// exists before anything changes on a box. A move also reserves its
+	// source account against writers of the dashboard's own making, in
+	// either order of admission: its removal deletes every file not
+	// modified since the copy started, not only the ones rsync listed, so
+	// a copy landing in that account meanwhile (with its old timestamps
+	// kept) could be removed without ever having been copied on, and a
+	// move must not start from an account a copy is still writing into
+	// (fred on PR 171). Account-wide, since paths across two boxes are
+	// not compared.
 	m.xferMu.Lock()
 	for _, o := range m.xfers {
-		if o.t.SrcBoxID == srcID && xferActive(o.t.Phase) {
+		if !xferActive(o.t.Phase) {
+			continue
+		}
+		if o.t.SrcBoxID == srcID {
 			m.xferMu.Unlock()
 			return TransferView{}, fmt.Errorf("%w: %s already has a copy in progress", ErrTransferBusy, sp.box.Name)
+		}
+		if o.t.DstEndp == t.DstEndp {
+			m.xferMu.Unlock()
+			return TransferView{}, fmt.Errorf("%w: %s is already receiving a copy", ErrTransferBusy, dp.box.Name)
+		}
+		if o.t.Move && o.t.SrcEndp == t.DstEndp {
+			m.xferMu.Unlock()
+			return TransferView{}, fmt.Errorf("%w: a move from %s is in progress; nothing is copied into that account until it ends", ErrTransferBusy, dp.box.Name)
+		}
+		if t.Move && o.t.DstEndp == t.SrcEndp {
+			m.xferMu.Unlock()
+			return TransferView{}, fmt.Errorf("%w: %s is still receiving a copy; a move from it waits until that copy ends", ErrTransferBusy, sp.box.Name)
 		}
 	}
 	if err := m.st.CreateTransfer(ctx, &t); err != nil {
@@ -636,12 +795,13 @@ func (m *Manager) xferSetupLocked(ctx context.Context, j *xferJob, sp, dp *polle
 	if err != nil {
 		return fail(err)
 	}
-	dir, err := xferDstPrepare(ctx, dcli, t.Token, t.DstPath, blob)
-	if dir != "" {
-		// The claim answered: this job created the directory. Only then
-		// may a failed setup remove it (if still empty); a refused or
-		// unanswered claim proves nothing, and a directory that already
-		// existed is never touched (Codex on PR 142).
+	_, created, err := xferDstPrepare(ctx, dcli, t.Token, t.DstPath, blob, t.DstMode)
+	if created {
+		// The claim answered DST: this job created the directory. Only
+		// then may a failed setup remove it (if still empty); a refused
+		// or unanswered claim proves nothing, and a directory that
+		// already existed (a DIR answer) is never touched (Codex on PR
+		// 142).
 		t.Pending |= store.TransferPendingDstEmpty
 	}
 	if err != nil {
@@ -659,7 +819,7 @@ func (m *Manager) xferSetupLocked(ctx context.Context, j *xferJob, sp, dp *polle
 	if err := m.xferSave(j, t); err != nil {
 		return fail(err)
 	}
-	confirmed, err := xferLaunch(ctx, cli, t.Token, resolved, xferDest{dp.box.User, dp.box.Host, dp.box.Port, t.DstHostKey})
+	confirmed, err := xferLaunch(ctx, cli, t.Token, resolved, xferDest{dp.box.User, dp.box.Host, dp.box.Port, t.DstHostKey}, t.DstMode, t.Move)
 	var refused *xferRefusal
 	if errors.As(err, &refused) {
 		return fail(err) // the launch script refused before starting anything
@@ -697,6 +857,14 @@ func (m *Manager) CancelTransfer(ctx context.Context, srcID, id int64) error {
 	t := m.xferSnapshot(j)
 	if t.Phase != xferRunning && t.Phase != xferUnconfirmed {
 		return fmt.Errorf("%w: the transfer is %s", ErrTransferBusy, t.Phase)
+	}
+	m.xferMu.Lock()
+	removing := j.live.stage == "remove"
+	m.xferMu.Unlock()
+	if removing {
+		// The runner ignores the signal from here on (see xferRunScript);
+		// say so instead of reporting a cancel that changes nothing.
+		return fmt.Errorf("%w: the copy has completed and the source is being removed; that step cannot be stopped", ErrTransferBusy)
 	}
 	p, err := m.xferPoller(t.SrcBoxID, t.SrcEndp, t.SrcHostKey)
 	if err != nil {
@@ -738,11 +906,51 @@ func (m *Manager) RetryTransferCleanup(ctx context.Context, srcID, id int64) err
 	return m.xferCleanupLocked(ctx, j)
 }
 
+// RevokeTransferKey removes an active job's key line from its destination
+// box dstID (the box this changes, so its revision is the one the route
+// checks; the source record may be gone) once the source has stopped
+// answering or now names another machine: see xferRevokeKeyLocked.
+func (m *Manager) RevokeTransferKey(ctx context.Context, dstID, id int64) error {
+	j, err := m.xferJobFor(id, 0)
+	if err != nil {
+		return err
+	}
+	if m.xferSnapshot(j).DstBoxID != dstID {
+		return store.ErrNotFound
+	}
+	j.op.Lock()
+	defer j.op.Unlock()
+	t := m.xferSnapshot(j)
+	if !(t.Phase == xferRunning || t.Phase == xferUnconfirmed) {
+		return fmt.Errorf("%w: the transfer is %s; its cleanup, if any is owed, removes the key", ErrTransferBusy, t.Phase)
+	}
+	if lost, unreadable := m.xferSourceGone(j, t); !lost && !unreadable {
+		return fmt.Errorf("%w: the transfer is %s and its source answers; cancel it, or wait until it has not answered for %s", ErrTransferBusy, t.Phase, xferStale)
+	}
+	return m.xferRevokeKeyLocked(ctx, j)
+}
+
+// xferSourceGone is how an active job's source is out of reach, if it is:
+// lost (its record names another machine, or is gone) or unreadable (not
+// answering for xferStale).
+func (m *Manager) xferSourceGone(j *xferJob, t store.Transfer) (lost, unreadable bool) {
+	_, err := m.xferPoller(t.SrcBoxID, t.SrcEndp, t.SrcHostKey)
+	m.xferMu.Lock()
+	seen, serr := j.seen, j.err
+	m.xferMu.Unlock()
+	return errors.Is(err, ErrTransferIdentity), xferUnreadable(t, seen, serr, time.Now())
+}
+
 // DismissTransfer forgets a finished job. While cleanup is still owed it
 // takes force, and the answer lists what may be left on the boxes. A job
 // that is not finished but whose source box was removed or now names
 // another machine can never be read, cancelled or cleaned up again; force
-// forgets it too, touching neither box (daybreak review B2).
+// forgets it too, touching neither box (daybreak review B2). So does a job
+// whose source has stopped answering for xferStale: forgetting it is the
+// operator's explicit word that the copy may still be running there, and
+// it frees the source box and the destination account for new transfers,
+// which is why it is never automatic and never implied by the key's
+// expiry (the expiry stops new logins, not a session already open).
 func (m *Manager) DismissTransfer(ctx context.Context, id int64, force bool) ([]string, error) {
 	j, err := m.xferJobFor(id, 0)
 	if err != nil {
@@ -754,12 +962,16 @@ func (m *Manager) DismissTransfer(ctx context.Context, id int64, force bool) ([]
 	defer j.op.Unlock()
 	t := m.xferSnapshot(j)
 	if !xferFinal(t.Phase) {
-		if _, err := m.xferPoller(t.SrcBoxID, t.SrcEndp, t.SrcHostKey); !errors.Is(err, ErrTransferIdentity) {
+		lost, unreadable := m.xferSourceGone(j, t)
+		if !lost && !unreadable {
 			return nil, fmt.Errorf("%w: the transfer is %s; cancel it first", ErrTransferBusy, t.Phase)
 		}
 		left := append([]string{"the copy may still be running on the source"}, cleanupWords(t.Pending)...)
 		if !force {
-			return left, fmt.Errorf("%w: the source box is gone or points elsewhere, so this copy cannot be checked or stopped from here (%s); dismiss anyway", ErrTransferBusy, strings.Join(left, "; "))
+			if lost {
+				return left, fmt.Errorf("%w: the source box is gone or points elsewhere, so this copy cannot be checked or stopped from here (%s); dismiss anyway", ErrTransferBusy, strings.Join(left, "; "))
+			}
+			return left, fmt.Errorf("%w: the source has not answered for %s, so this copy cannot be checked or stopped from here (%s); stop tracking it anyway", ErrTransferBusy, xferStale, strings.Join(left, "; "))
 		}
 		return left, m.xferForget(ctx, id)
 	}
@@ -809,7 +1021,7 @@ func (m *Manager) xferView(id int64) TransferView {
 	t, l, seen, serr := j.t, j.live, j.seen, j.err
 	m.xferMu.Unlock()
 	v := TransferView{Transfer: t, Cleanup: cleanupWords(t.Pending), LastSeen: seen, StatusErr: serr,
-		Skipped: l.skipped, ErrCount: l.errCount, Errors: l.errors, Progress: parseProgress(l.progress)}
+		Skipped: l.skipped, Kept: l.kept, Conflicts: l.conflicts, ErrCount: l.errCount, Errors: l.errors, Progress: parseProgress(l.progress), Stage: l.stage}
 	// Scanning: the runner was seen running and rsync has not printed
 	// progress yet (it is building its file list).
 	v.Scanning = t.Phase == xferRunning && v.Progress == nil && !seen.IsZero() && l.started && l.rc == ""
@@ -819,12 +1031,14 @@ func (m *Manager) xferView(id int64) TransferView {
 	if s, ok := m.State(t.DstBoxID); ok {
 		v.DstName = s.Name
 	}
+	v.SrcUnreadable = xferUnreadable(t, seen, serr, time.Now())
 	if xferActive(t.Phase) || t.Pending != 0 {
 		var why []string
 		if _, err := m.xferPoller(t.SrcBoxID, t.SrcEndp, t.SrcHostKey); errors.Is(err, ErrTransferIdentity) {
 			why = append(why, "source: "+err.Error())
 			v.SrcLost = xferActive(t.Phase)
 		}
+		v.KeyRevocable = (v.SrcLost || v.SrcUnreadable) && t.Pending&store.TransferPendingDstKey != 0
 		if t.Pending&(store.TransferPendingDstKey|store.TransferPendingDstEmpty) != 0 {
 			if _, err := m.xferPoller(t.DstBoxID, t.DstEndp, t.DstHostKey); errors.Is(err, ErrTransferIdentity) {
 				why = append(why, "destination: "+err.Error())

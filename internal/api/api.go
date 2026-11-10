@@ -35,6 +35,8 @@ import (
 	"unicode/utf8"
 
 	"pmss-fleet-manager/internal/collect"
+	"pmss-fleet-manager/internal/pmdb"
+	"pmss-fleet-manager/internal/pmplans"
 	"pmss-fleet-manager/internal/probe"
 	"pmss-fleet-manager/internal/qbt"
 	"pmss-fleet-manager/internal/rtorrent"
@@ -255,14 +257,14 @@ func changesNoBox(route string) bool {
 		"POST " + boxRoute + "/logs/read", "POST " + boxRoute + "/containers/{cid}/logs",
 		"POST /api/detect", "POST /api/transfers/{tid}/dismiss", "POST " + boxRoute + "/transfers/dirs",
 		"POST /api/alerts/ack-all", "POST /api/alerts/{id}/ack", "DELETE /api/alerts/{id}", "POST /api/alerts/clear-resolved",
-		"PUT /api/settings", "POST /api/services/sync", "POST /api/pmdb/sync":
+		"PUT /api/settings", "POST /api/services/sync", "POST /api/pmdb/sync", "POST /api/plans/sync":
 		return true
 	}
 	return false
 }
 
 // errMonitorOnly is the answer to a box-changing request in monitor-only mode.
-var errMonitorOnly = errors.New("this dashboard runs in monitor-only mode: torrent, client, discovery, container and transfer actions are refused")
+var errMonitorOnly = errors.New("this dashboard runs in monitor-only mode: torrent, client, discovery, container, transfer and password actions are refused")
 
 // boxWrite refuses h in monitor-only mode, before it reads the request or
 // reaches a box, and otherwise requires ?rev=, the box record revision the
@@ -325,6 +327,7 @@ func (s *Server) routes() {
 	handle("POST "+bp+boxRoute+"/probe", s.handleProbe) // runs the probe over SSH: POST so the CSRF check applies
 	handle("POST "+bp+boxRoute+"/refresh", s.handleRefresh)
 	handle("POST "+bp+boxRoute+"/du", s.handleDu)
+	handle("POST "+bp+boxRoute+"/password", s.handleChangePassword)
 	handle("POST "+bp+boxRoute+"/qbt/{action}", s.handleQbtAction)
 	handle("POST "+bp+boxRoute+"/qbt/torrents/{hash}/{action}", s.handleTorrentAction)
 	handle("POST "+bp+boxRoute+"/qbt/torrents", s.handleAddTorrents) // literal segment wins over {action}
@@ -339,9 +342,9 @@ func (s *Server) routes() {
 	handle("POST "+bp+boxRoute+"/containers/{cid}/logs", s.handleContainerLogs) // literal segment wins over {action}
 	handle("GET "+bp+"/api/transfers", s.handleTransfers)
 	handle("POST "+bp+boxRoute+"/transfers", s.handleStartTransfer)
-	handle("POST "+bp+boxRoute+"/transfers/dirs", s.handleTransferDirs) // lists one folder over SSH (reads only): POST so the CSRF check applies; literal segment wins over {tid}
-	handle("POST "+bp+boxRoute+"/transfers/{tid}/{action}", s.handleTransferAction)
-	handle("POST "+bp+"/api/transfers/{tid}/dismiss", s.handleDismissTransfer) // forgets a finished job: changes no box
+	handle("POST "+bp+boxRoute+"/transfers/dirs", s.handleTransferDirs)             // lists one folder over SSH (reads only): POST so the CSRF check applies; literal segment wins over {tid}
+	handle("POST "+bp+boxRoute+"/transfers/{tid}/{action}", s.handleTransferAction) // cancel and cleanup under the source box; revoke-key under the destination
+	handle("POST "+bp+"/api/transfers/{tid}/dismiss", s.handleDismissTransfer)      // forgets a finished job: changes no box
 	handle("POST "+bp+"/api/detect", s.handleDetect)
 	handle("GET "+bp+"/api/alerts", s.handleAlerts)
 	handle("POST "+bp+"/api/alerts/ack-all", s.handleAckAll)
@@ -373,6 +376,8 @@ func (s *Server) routes() {
 	handle("POST "+bp+"/api/services/sync", s.handleServicesSync)
 	handle("GET "+bp+"/api/pmdb", s.handlePMDB)
 	handle("POST "+bp+"/api/pmdb/sync", s.handlePMDBSync)
+	handle("GET "+bp+"/api/plans", s.handlePlans)
+	handle("POST "+bp+"/api/plans/sync", s.handlePlansSync)
 
 	static, _ := fs.Sub(web.FS, "static")
 	fileServer := http.FileServer(http.FS(static))
@@ -669,24 +674,28 @@ const sseWriteTimeout = 30 * time.Second
 
 // boxInput is the writable box shape, including secrets.
 type boxInput struct {
-	Name          string `json:"name"`
-	Host          string `json:"host"`
-	Port          int    `json:"port"`
-	User          string `json:"user"`
-	AuthMethod    string `json:"auth_method"`
-	KeyPath       string `json:"key_path"`
-	Password      string `json:"password"`
-	Type          string `json:"type"`
-	Plan          string `json:"plan"`
-	Datacenter    string `json:"datacenter"`
-	Renewal       string `json:"renewal"`
-	QbtEnabled    bool   `json:"qbt_enabled"`
-	QbtPort       int    `json:"qbt_port"`
-	QbtUser       string `json:"qbt_user"`
-	QbtPass       string `json:"qbt_pass"`
-	QbtStartCmd   string `json:"qbt_start_cmd"`
-	RtEnabled     bool   `json:"rt_enabled"`
-	RtSCGI        string `json:"rt_scgi"`
+	Name        string `json:"name"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	User        string `json:"user"`
+	AuthMethod  string `json:"auth_method"`
+	KeyPath     string `json:"key_path"`
+	Password    string `json:"password"`
+	Type        string `json:"type"`
+	Plan        string `json:"plan"`
+	Datacenter  string `json:"datacenter"`
+	Renewal     string `json:"renewal"`
+	QbtEnabled  bool   `json:"qbt_enabled"`
+	QbtPort     int    `json:"qbt_port"`
+	QbtUser     string `json:"qbt_user"`
+	QbtPass     string `json:"qbt_pass"`
+	QbtStartCmd string `json:"qbt_start_cmd"`
+	RtEnabled   bool   `json:"rt_enabled"`
+	RtSCGI      string `json:"rt_scgi"`
+	// IOWeight and CPUWeight are typed-in plan priorities (0 = from the
+	// plan catalogue), on systemd's weight scale.
+	IOWeight      int    `json:"io_weight"`
+	CPUWeight     int    `json:"cpu_weight"`
 	DockerEnabled bool   `json:"docker_enabled"`
 	DuEnabled     *bool  `json:"du_enabled"`
 	Enabled       *bool  `json:"enabled"`
@@ -720,6 +729,9 @@ func (in boxInput) validate() error {
 	}
 	if !collect.ValidRtEndpoint(strings.TrimSpace(in.RtSCGI)) {
 		return errors.New("rt_scgi must be blank, unix:/absolute/path or tcp:127.0.0.1:port")
+	}
+	if in.IOWeight < 0 || in.IOWeight > pmplans.MaxWeight || in.CPUWeight < 0 || in.CPUWeight > pmplans.MaxWeight {
+		return fmt.Errorf("io_weight and cpu_weight must be 0 (from the plan catalogue) or 1..%d", pmplans.MaxWeight)
 	}
 	switch in.Type {
 	case "", "seedbox", "storage":
@@ -757,6 +769,7 @@ func (in boxInput) apply(b *store.Box) {
 	b.Plan, b.Datacenter, b.Renewal = strings.TrimSpace(in.Plan), strings.TrimSpace(in.Datacenter), in.Renewal
 	b.QbtEnabled, b.QbtPort, b.QbtUser, b.QbtPass, b.QbtStartCmd = in.QbtEnabled, in.QbtPort, in.QbtUser, in.QbtPass, in.QbtStartCmd
 	b.RtEnabled, b.RtSCGI = in.RtEnabled, strings.TrimSpace(in.RtSCGI)
+	b.IOWeight, b.CPUWeight = in.IOWeight, in.CPUWeight
 	b.DockerEnabled = in.DockerEnabled
 	if in.DuEnabled != nil {
 		b.DuEnabled = *in.DuEnabled
@@ -1215,6 +1228,43 @@ func clipStr(s string, n int) string {
 	return s[:cut] + "…"
 }
 
+// handleChangePassword takes {"current":"…","new":"…","targets":["account",
+// "web","qbt"]} and answers with what happened to each target (see
+// collect.ChangePassword). A request the dashboard refuses outright is a
+// 400; once the box was reached the answer is a 200 that says, per target,
+// changed, failed, skipped or unknown. Neither password is logged or
+// echoed.
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	id, err := idParam(r)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	var in struct {
+		Current string   `json:"current"`
+		New     string   `json:"new"`
+		Targets []string `json:"targets"`
+	}
+	if err := decodeStrict(r, &in); err != nil {
+		writeErr(w, 400, errors.New("bad body")) // the decoder's own message could quote the input
+		return
+	}
+	// The change bounds itself, and finishes even if this request goes away
+	// (collect.ChangePassword): stopping qBittorrent can take a minute per
+	// attempt, the rest is seconds.
+	res, err := s.m.ChangePassword(r.Context(), id, collect.PasswordRequest{Current: in.Current, New: in.New, Targets: in.Targets})
+	switch {
+	case errors.Is(err, collect.ErrPasswordInput):
+		writeErr(w, 400, err)
+	case errors.Is(err, collect.ErrPasswordBusy):
+		writeErr(w, 409, err)
+	case err != nil:
+		writeErr(w, actionCode(err), err)
+	default:
+		writeJSON(w, 200, res)
+	}
+}
+
 // handleSetDiscovery takes {"dht":bool,"pex":bool,"lsd":bool} (any subset).
 func (s *Server) handleSetDiscovery(w http.ResponseWriter, r *http.Request) {
 	id, err := idParam(r)
@@ -1322,6 +1372,11 @@ func (s *Server) handleTransferAction(w http.ResponseWriter, r *http.Request) {
 		err = s.m.CancelTransfer(ctx, id, tid)
 	case "cleanup":
 		err = s.m.RetryTransferCleanup(ctx, id, tid)
+	case "revoke-key":
+		// The route's box is the DESTINATION here: the box whose
+		// authorized_keys changes, and whose revision ?rev= names. The
+		// source may be gone or silent, which is what this is for.
+		err = s.m.RevokeTransferKey(ctx, id, tid)
 	default:
 		writeErr(w, 400, fmt.Errorf("unknown action %q", r.PathValue("action")))
 		return
@@ -1771,16 +1826,10 @@ func (s *Server) handleAckAll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
-// pmdbMinKeyLen is the shortest upload key accepted: the catalogue refuses
-// to start with one under 24 characters, so a shorter one is a paste gone
-// wrong.
-const pmdbMinKeyLen = 24
-
 // mergeSecret applies a settings PUT to a stored secret: a typed value
 // replaces it, an empty one keeps it, the clear flag removes it. A secret
 // holding one of the forbidden characters is a paste gone wrong, not a
-// key (quotes and line breaks for either; spaces too for the PM API key,
-// while a pmdb upload key is a passphrase that may have them).
+// key (quotes, line breaks and spaces for the PM API key).
 func mergeSecret(typed, stored string, remove bool, what, forbidden string) (string, error) {
 	typed = strings.TrimSpace(typed)
 	switch {
@@ -1816,11 +1865,26 @@ func (s *Server) handlePMDB(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePMDBSync(w http.ResponseWriter, r *http.Request) {
 	if v := s.m.PMDB(); !v.Configured {
-		writeErr(w, 400, errors.New("pmdb.fyi submission is not enabled, or no upload key is set"))
+		writeErr(w, 400, errors.New("pmdb.fyi submission is not enabled, or no submission identifier is set"))
 		return
 	}
 	s.m.SyncPMDB(r.Context())
 	writeJSON(w, 200, s.m.PMDB())
+}
+
+func (s *Server) handlePlans(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, s.m.Plans())
+}
+
+// handlePlansSync reads the campaign page now (the button on the settings
+// page and on a box whose priorities are unknown). It needs no key: the
+// page is public and the request carries nothing about the account.
+func (s *Server) handlePlansSync(w http.ResponseWriter, r *http.Request) {
+	if err := s.m.SyncPlans(r.Context()); err != nil {
+		writeErr(w, 502, err)
+		return
+	}
+	writeJSON(w, 200, s.m.Plans())
 }
 
 func (s *Server) handleSetSettings(w http.ResponseWriter, r *http.Request) {
@@ -1834,8 +1898,8 @@ func (s *Server) handleSetSettings(w http.ResponseWriter, r *http.Request) {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
 	in := s.m.Settings()
-	prevKey, prevPMDBKey := in.PMAPIKey, in.PMDBUploadKey
-	in.PMAPIKey, in.PMDBUploadKey = "", ""
+	prevKey := in.PMAPIKey
+	in.PMAPIKey = ""
 	if err := json.Unmarshal(body, &in); err != nil {
 		writeErr(w, 400, err)
 		return
@@ -1848,21 +1912,17 @@ func (s *Server) handleSetSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.ClearPMAPIKey = false
-	in.PMDBUploadKey, err400 = mergeSecret(in.PMDBUploadKey, prevPMDBKey, in.ClearPMDBUploadKey, "pmdb upload key", "\t\r\n\"'")
-	if err400 != nil {
-		writeErr(w, 400, err400)
-		return
+	// The catalogue's text rule for the identifier, applied here so a save
+	// fails in the browser rather than every submission failing later.
+	in.PMDBUsername = strings.TrimSpace(in.PMDBUsername)
+	if in.PMDBUsername != "" {
+		if _, ok := pmdb.CleanText(in.PMDBUsername, pmdb.MaxUsername); !ok {
+			writeErr(w, 400, fmt.Errorf("the pmdb.fyi submission identifier must be 1 to %d characters with no line breaks or control characters", pmdb.MaxUsername))
+			return
+		}
 	}
-	if in.ClearPMDBUploadKey {
-		in.PMDBEnabled = false // "remove key" is the way out of the integration too; a key is what it runs on
-	}
-	in.ClearPMDBUploadKey = false
-	if n := len(in.PMDBUploadKey); n > 0 && n < pmdbMinKeyLen {
-		writeErr(w, 400, fmt.Errorf("pmdb upload key is too short (%d characters, the catalogue's keys have at least %d)", n, pmdbMinKeyLen))
-		return
-	}
-	if in.PMDBEnabled && in.PMDBUploadKey == "" {
-		writeErr(w, 400, errors.New("pmdb.fyi submission needs an upload key; enter one or untick the box"))
+	if in.PMDBEnabled && in.PMDBUsername == "" {
+		writeErr(w, 400, errors.New("pmdb.fyi submission needs a submission identifier; enter one or untick the box"))
 		return
 	}
 	if in.PollIntervalSec < 5 || in.PollIntervalSec > 3600 {

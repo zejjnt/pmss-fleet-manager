@@ -40,10 +40,18 @@ import (
 )
 
 const (
-	probeTimeout  = 45 * time.Second
-	apiTimeout    = 30 * time.Second
-	duTimeout     = 20 * time.Minute
-	defaultQbtCmd = `cd "$HOME" && ( "$HOME/bin/qbittorrent-nox" -d </dev/null >/dev/null 2>&1 )`
+	probeTimeout = 45 * time.Second
+	// probeOutputLimit bounds the probe's stdout in place of the
+	// transport's 16 MiB. The script's own caps add up to about 3.5 MiB
+	// at the very most (two traffic files and two live rings of 256 KiB,
+	// up to 4,096 processes with 400-byte command lines and their stat
+	// lines, the log listings); a real box sends a few KiB. A box that
+	// sends more is cut off and its poll fails, whatever was kept, so
+	// the parser never sees megabytes of one section (2026-11 audits).
+	probeOutputLimit = 6 << 20
+	apiTimeout       = 30 * time.Second
+	duTimeout        = 20 * time.Minute
+	defaultQbtCmd    = `cd "$HOME" && ( "$HOME/bin/qbittorrent-nox" -d </dev/null >/dev/null 2>&1 )`
 )
 
 type poller struct {
@@ -62,6 +70,7 @@ type poller struct {
 	prevCPUAt   time.Time
 	prevTicks   probe.CPUTicks // last /proc/stat reading, for the host-wide busy figure
 	prevTicksAt time.Time
+	ioHist      []ioSample         // the last hour's iowait figures, oldest first (IOWaitState)
 	procPrev    map[int]procSample // last poll's per-pid CPU readings, see appsFromSnapshot
 	// qbtBinStat/qbtBinVersion remember the installed binary's stat and the
 	// version it answered, so the probe can skip --version (which writes to
@@ -117,6 +126,11 @@ type poller struct {
 	// aborts promptly instead of blocking a box edit/removal for minutes.
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	// pwMu admits one password change at a time (ChangePassword); pwProbe
+	// is the test hook for its login check after a lost connection.
+	pwMu    sync.Mutex
+	pwProbe func(ctx context.Context, pw string) (bool, error)
 
 	actionMu sync.Mutex
 	actionAt time.Time // last stop/restart, see QbtAction
@@ -567,10 +581,12 @@ func (p *poller) poll(ctx context.Context) {
 	st.HostKeyFP = fingerprintOrEmpty(p.hostKey()) // after the dial: the first connect pins it
 	tag := probe.NewTag()
 	inventory := p.inventoryDue(start) // consumes a pending request: one that lands from here on is for the next poll
+	settings := p.m.Settings()
+	catalogue := inventory && settings.PMDBEnabled && settings.PMDBUsername != "" // the catalogue's two figures: only while it is on
 	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
-	out, stderr, err := cli.Run(pctx, "sh", strings.NewReader(probe.ScriptWith(tag, p.qbtBinStat, inventory)))
+	out, stderr, err := cli.RunLimited(pctx, "sh", strings.NewReader(probe.ScriptWith(tag, p.qbtBinStat, inventory, catalogue)), probeOutputLimit)
 	cancel()
-	if err != nil && len(out) == 0 {
+	if err != nil && (len(out) == 0 || errors.Is(err, sshx.ErrOutputLimit)) {
 		p.mu.Lock()
 		if p.ssh != nil {
 			p.ssh.Close()
@@ -588,10 +604,13 @@ func (p *poller) poll(ctx context.Context) {
 		p.fail(ctx, &st, err, start)
 		return
 	}
+	// Carry first, then cache: an inventory that did not ask for the
+	// catalogue facts (the integration off, or an identifier not yet set)
+	// keeps the last ones, so re-enabling does not post the fleet from
+	// the fallback figures and again after the next inventory.
+	snap.CarryInventory(p.inv)
 	if snap.Inventory {
 		p.inv, p.invAt = snap.InventoryOnly(), start
-	} else {
-		snap.CarryInventory(p.inv)
 	}
 	p.qbtBinStat, p.qbtBinVersion, snap.Qbt.BinaryVersion = resolveQbtVersion(p.qbtBinStat, p.qbtBinVersion, snap.Qbt)
 	p.apply(&st, snap)
@@ -732,8 +751,64 @@ func (p *poller) applyHostCPU(st *BoxState, snap *probe.Snapshot) {
 		st.HostSys.CPUBusyPct = pctOf(cur.Busy - prev.Busy)
 		st.HostSys.CPUIOWaitPct = pctOf(cur.IOWait - prev.IOWait)
 		st.HostSys.CPUStealPct = pctOf(cur.Steal - prev.Steal)
+		p.ioHist = appendIOSample(p.ioHist, ioSample{at: snap.At, pct: st.HostSys.CPUIOWaitPct})
 	}
+	st.HostSys.IOWait = ioWaitAverages(p.ioHist, snap.At)
 	p.prevTicks, p.prevTicksAt = cur, snap.At
+}
+
+// ioSample is one poll's host iowait.
+type ioSample struct {
+	at  time.Time
+	pct float64
+}
+
+// ioHistMax bounds the ring whatever the poll interval (an hour at the
+// 10 s minimum is 360).
+const ioHistMax = 400
+
+// appendIOSample adds a sample and drops those older than an hour or
+// beyond the cap.
+func appendIOSample(h []ioSample, s ioSample) []ioSample {
+	h = append(h, s)
+	cut := 0
+	for cut < len(h) && (h[cut].at.Before(s.at.Add(-time.Hour)) || len(h)-cut > ioHistMax) {
+		cut++
+	}
+	return append(h[:0:0], h[cut:]...) // a fresh slice: the old backing array is not kept growing
+}
+
+// ioWaitAverages is the mean of the samples within each window ending at
+// now; polls are evenly spaced, so a plain mean is the time average.
+func ioWaitAverages(h []ioSample, now time.Time) IOWaitState {
+	var st IOWaitState
+	var sum15, sum30, sum60 float64
+	for _, s := range h {
+		age := now.Sub(s.at)
+		if age < 0 || age > time.Hour {
+			continue
+		}
+		sum60 += s.pct
+		st.N60++
+		if age <= 30*time.Minute {
+			sum30 += s.pct
+			st.N30++
+		}
+		if age <= 15*time.Minute {
+			sum15 += s.pct
+			st.N15++
+		}
+	}
+	if st.N15 > 0 {
+		st.Avg15 = sum15 / float64(st.N15)
+	}
+	if st.N30 > 0 {
+		st.Avg30 = sum30 / float64(st.N30)
+	}
+	if st.N60 > 0 {
+		st.Avg60 = sum60 / float64(st.N60)
+	}
+	return st
 }
 
 func classify(st *BoxState) (string, string) {
@@ -843,6 +918,7 @@ func (p *poller) apply(st *BoxState, snap *probe.Snapshot) {
 	h := snap.Host
 	st.HostSys = HostState{UptimeSec: h.UptimeSec, Load1: h.Load1, Load5: h.Load5, Load15: h.Load15,
 		MemTotal: h.MemTotal, MemAvail: h.MemAvail, SwapTotal: h.SwapTotal, SwapKnown: h.SwapKnown, NCPU: h.NCPU, CPUMHz: h.CPUMHz, Kernel: clip(h.Kernel, 128), Debian: clip(h.Debian, 64), PMSSVersion: clip(h.PMSSVersion, 64),
+		Virt: clip(h.Virt, 64), Distro: clip(h.Distro, 256), Arch: clip(h.Arch, 64), Users: h.Users, UsersKnown: h.UsersKnown, CPUMHzYABS: h.CPUMHzYABS, DiskYABS: h.DiskYABS,
 		HomeFSType: clip(snap.HomeFS.Type, 32), HomeSize: snap.HomeFS.Size, HomeUsed: snap.HomeFS.Used, HomeAvail: snap.HomeFS.Avail,
 		CPUModel: clip(h.CPUModel, 128), CPUShort: clip(h.CPUShort, 64), CPUFlags: clip(strings.Join(h.CPUFlags, " "), 2048),
 		GPUPresent: h.GPU.Present, GPUDevice: clip(h.GPU.Device, 128), GPUVendor: h.GPU.Vendor, GPUAccess: h.GPU.Accessible, HWEncode: hwEncodeLabel(h.GPU)}
@@ -1107,7 +1183,7 @@ func (p *poller) pollQbt(ctx context.Context, st *BoxState, snap *probe.Snapshot
 	qs.Connection = connectionStatus(ss.ConnectionStatus)
 	// From qs's own carried value, not st.Qbt's: the carry already dropped
 	// it when the process was gone or restarted (fred review on PR 87).
-	qs.FirewalledSince = firewalledSince(qs.FirewalledSince, qs.Connection, time.Now())
+	qs.FirewalledSince = firewalledSince(qs.FirewalledSince, qs.Connection, len(md.Torrents), time.Now())
 	if f, err := strconv.ParseFloat(strings.TrimSpace(ss.GlobalRatio), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 && f < 1e9 {
 		qs.GlobalRatio = f // qBittorrent sends "∞" for undefined, which parses as 0 here
 	}
@@ -1215,9 +1291,17 @@ func qbtProcKey(procs []probe.ProcInfo) (key string, known bool) {
 
 // firewalledSince carries the time the client was first seen not
 // connected: kept while it stays firewalled or disconnected, cleared when
-// it is connected or the status is unknown.
-func firewalledSince(prev, conn string, now time.Time) string {
+// it is connected or the status is unknown. A client with no torrents is
+// not timed while "firewalled": libtorrent clears that flag on the first
+// incoming peer connection, and with nothing announced no peer can learn
+// the port, so an idle client stays firewalled for good whatever the port
+// (pm5 sat so for 11 days). The clock starts with the first torrent.
+// "disconnected" (no listen socket at all) is timed regardless.
+func firewalledSince(prev, conn string, torrents int, now time.Time) string {
 	if conn != "firewalled" && conn != "disconnected" {
+		return ""
+	}
+	if conn == "firewalled" && torrents == 0 {
 		return ""
 	}
 	if _, err := time.Parse(time.RFC3339, prev); err == nil {
@@ -1428,10 +1512,13 @@ const (
 // and everything past the top maxDuEntries summed into one entry, or a
 // hostile home with millions of top-level entries makes a cache row of
 // 100 MB that every poll re-reads.
-func foldDu(ds []probe.DirUsage) []DirEntry {
+func foldDu(ds []probe.DirUsage, rest int64) []DirEntry {
 	out := make([]DirEntry, 0, min(len(ds), maxDuEntries+1))
 	for _, d := range ds {
 		out = append(out, DirEntry{Name: clip(d.Name, 255), Bytes: d.Bytes})
+	}
+	if rest > 0 { // what ParseDu already folded past its own cap joins the rest entry
+		out = append(out, DirEntry{Name: duRestName, Bytes: rest})
 	}
 	return capEntries(out)
 }
@@ -1719,8 +1806,8 @@ func (p *poller) rawProbe(ctx context.Context) (map[string]string, error) {
 	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	tag := probe.NewTag()
-	out, stderr, err := cli.Run(pctx, "sh", strings.NewReader(probe.ScriptWithTag(tag)))
-	if err != nil && len(out) == 0 {
+	out, stderr, err := cli.RunLimited(pctx, "sh", strings.NewReader(probe.ScriptWithTag(tag)), probeOutputLimit)
+	if err != nil && (len(out) == 0 || errors.Is(err, sshx.ErrOutputLimit)) {
 		return nil, fmt.Errorf("probe: %v %s", err, strings.TrimSpace(string(stderr)))
 	}
 	secs := probe.SectionsTagged(out, tag)

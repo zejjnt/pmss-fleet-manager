@@ -30,6 +30,7 @@ import (
 
 	"pmss-fleet-manager/internal/pmapi"
 	"pmss-fleet-manager/internal/pmdb"
+	"pmss-fleet-manager/internal/pmplans"
 	"pmss-fleet-manager/internal/qbt"
 	"pmss-fleet-manager/internal/rtorrent"
 	"pmss-fleet-manager/internal/sshx"
@@ -127,20 +128,29 @@ type Manager struct {
 	svc         servicesCache
 	syncMu      sync.Mutex // one SyncServices at a time: an older fetch must not land after a newer one
 
+	// The plan catalogue (plans.go): plansMu guards plans, plansSyncMu
+	// serialises SyncPlans.
+	pmplans     *pmplans.Client
+	plansMu     sync.RWMutex
+	plans       plansCache
+	plansSyncMu sync.Mutex
+
 	// The pmdb.fyi catalogue integration (pmdb.go): pmdbMu guards pmdbSt,
 	// pmdbSyncMu serialises SyncPMDB, pmdbWakeCh nudges the loop.
 	pmdb       *pmdb.Client
 	pmdbMu     sync.Mutex
 	pmdbSyncMu sync.Mutex
 	pmdbSt     pmdbState
-	// pmdbSettled is the process-lifetime record of decided hosts (see
-	// pmdbStatus.decided), keyed by catalogue name with the standing to
-	// show ("listed" or "submitted"). Outside pmdbState on purpose: a reset
-	// (a new key, a re-enable) and a host dropping out of the candidates
-	// clear display, error and backoff state, never a decision, or a later
-	// stale or hostile list could have a host posted a second time.
-	pmdbSettled map[string]string // under pmdbMu
-	pmdbWakeCh  chan struct{}
+	// pmdbDone is the receipt of every host's last accepted submission
+	// (the pmdb_submissions table, loaded at Start), keyed by catalogue
+	// name, and pmdbAttempts when the last submissions were attempted, for
+	// the rolling window. Both outside pmdbState on purpose: a reset (a
+	// new identifier, a re-enable) clears display, error and backoff state,
+	// never a receipt and never the window, or a re-enable could post a
+	// host a second time or buy more submissions.
+	pmdbDone     map[string]store.PMDBSubmission // under pmdbMu
+	pmdbAttempts []time.Time                     // under pmdbMu
+	pmdbWakeCh   chan struct{}
 
 	// Box-to-box copies (transfer_jobs.go), by row id.
 	xferMu sync.Mutex
@@ -156,6 +166,7 @@ func New(st *store.Store, log *slog.Logger) *Manager {
 	m := &Manager{st: st, bus: NewBus(), log: log, states: map[int64]*BoxState{}, pollers: map[int64]*poller{},
 		pmapi:        &pmapi.Client{URL: os.Getenv("PMSS_PMAPI_URL")}, // URL overrides are for testing against a mock
 		pmdb:         &pmdb.Client{URL: os.Getenv("PMSS_PMDB_URL")},
+		pmplans:      &pmplans.Client{URL: os.Getenv("PMSS_PMPLANS_URL")},
 		pmdbWakeCh:   make(chan struct{}, 1),
 		rtLeases:     map[int64]chan struct{}{},
 		xfers:        map[int64]*xferJob{},
@@ -239,11 +250,11 @@ func (m *Manager) SetSettings(s store.Settings) {
 			}()
 		}
 	}
-	if prev.PMDBUploadKey != s.PMDBUploadKey || prev.PMDBEnabled != s.PMDBEnabled {
-		// A new key or a re-enable starts over from the public list: a
-		// "key refused" standing must not outlive the key it was for.
+	if prev.PMDBUsername != s.PMDBUsername || prev.PMDBEnabled != s.PMDBEnabled {
+		// A new identifier or a re-enable starts the display over (the
+		// receipts stay; a new identifier makes every host due by itself).
 		m.resetPMDB()
-		if s.PMDBEnabled && s.PMDBUploadKey != "" {
+		if s.PMDBEnabled && s.PMDBUsername != "" {
 			m.pmdbWake()
 		}
 	}
@@ -269,6 +280,12 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	m.settings.Store(&s)
 	m.loadServicesCache(ctx)
+	m.loadPlansCache(ctx)
+	if recs, err := m.st.PMDBSubmissions(ctx); err != nil {
+		m.log.Warn("pmdb receipts", "err", err) // each host is posted once more than it needed to be
+	} else {
+		m.pmdbDone = recs
+	}
 	boxes, err := m.st.ListBoxes(ctx)
 	if err != nil {
 		return err
@@ -631,6 +648,7 @@ func (m *Manager) AddBox(ctx context.Context, b *store.Box) error {
 		return err
 	}
 	m.startPoller(b, nil) // publishes the new box
+	m.plansWanted()       // a product the catalogue has not seen is looked up
 	return nil
 }
 
@@ -638,6 +656,11 @@ func (m *Manager) AddBox(ctx context.Context, b *store.Box) error {
 func (m *Manager) UpdateBox(ctx context.Context, b *store.Box, clears store.Clears) error {
 	m.boxMu.Lock()
 	defer m.boxMu.Unlock()
+	return m.updateBoxLocked(ctx, b, clears)
+}
+
+// updateBoxLocked is UpdateBox for a caller that holds boxMu.
+func (m *Manager) updateBoxLocked(ctx context.Context, b *store.Box, clears store.Clears) error {
 	if err := m.st.UpdateBox(ctx, b, clears); err != nil {
 		return err
 	}
@@ -713,6 +736,7 @@ func (m *Manager) UpdateBox(ctx context.Context, b *store.Box, clears store.Clea
 		return store.ErrNotFound
 	}
 	m.startPoller(fresh, prev) // carries the last measured data over; runs the hooks if disabled; publishes
+	m.plansWanted()
 	return nil
 }
 

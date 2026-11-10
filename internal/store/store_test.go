@@ -20,11 +20,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"pmss-fleet-manager/internal/secrets"
 )
@@ -74,16 +76,16 @@ func TestRoundTrip(t *testing.T) {
 	}
 	st.PollIntervalSec = 60
 	st.Theme = "light"
-	st.PMDBEnabled, st.PMDBUploadKey = true, "words-that-make-a-passphrase"
+	st.PMDBEnabled, st.PMDBUsername = true, "someone"
 	if err := s.SaveSettings(ctx, st); err != nil {
 		t.Fatal(err)
 	}
 	st, _ = s.GetSettings(ctx)
-	if st.PollIntervalSec != 60 || st.Theme != "light" || st.DiskThresholdPct != 90 || !st.PMDBEnabled || st.PMDBUploadKey != "words-that-make-a-passphrase" {
+	if st.PollIntervalSec != 60 || st.Theme != "light" || st.DiskThresholdPct != 90 || !st.PMDBEnabled || st.PMDBUsername != "someone" {
 		t.Fatalf("settings: %+v", st)
 	}
-	if pub := st.Public(); pub.PMDBUploadKey != "" || !pub.HasPMDBUploadKey || pub.PMAPIKey != "" {
-		t.Fatalf("public settings leak a key: %+v", pub)
+	if pub := st.Public(); pub.PMDBUsername != "someone" || pub.PMAPIKey != "" {
+		t.Fatalf("public settings: %+v", pub)
 	}
 
 	created, err := s.RaiseAlert(ctx, b.ID, "disk", "warn", "disk at 95%")
@@ -929,7 +931,7 @@ func TestReadPathRefusesForeignCiphertext(t *testing.T) {
 	if _, err := s.ListBoxes(ctx); !errors.Is(err, secrets.ErrWrongKey) || !strings.Contains(err.Error(), "WebUI password") {
 		t.Fatalf("foreign WebUI password: %v", err)
 	}
-	for _, kv := range []struct{ key, what string }{{"pm_api_key", "API key"}, {"pmdb_upload_key", "pmdb upload key"}} {
+	for _, kv := range []struct{ key, what string }{{"pm_api_key", "API key"}} {
 		if err := s.SetValue(ctx, kv.key, b.Seal("settings."+kv.key, "x")); err != nil {
 			t.Fatal(err)
 		}
@@ -1552,5 +1554,189 @@ func TestNewSecretColumnsScrubClearedPlaintext(t *testing.T) {
 	}
 	if v, _ := s.GetValue(context.Background(), inventoryKey); v != inventoryVersion {
 		t.Fatalf("inventory %q", v)
+	}
+}
+
+// Receipts of catalogue submissions: stored, replaced per host, times
+// round-tripped, and absent when never written.
+func TestPMDBSubmissions(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if recs, err := s.PMDBSubmissions(ctx); err != nil || len(recs) != 0 {
+		t.Fatalf("empty: %v %v", recs, err)
+	}
+	at := time.Date(2026, 11, 5, 12, 0, 0, 500, time.UTC)
+	if err := s.PutPMDBSubmission(ctx, PMDBSubmission{Hostname: "odin.pulsedmedia.com", Username: "someone", RowHash: "h1", SubmittedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutPMDBSubmission(ctx, PMDBSubmission{Hostname: "thor.pulsedmedia.com", Username: "someone", RowHash: "h2", SubmittedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutPMDBSubmission(ctx, PMDBSubmission{Hostname: "odin.pulsedmedia.com", Username: "else", RowHash: "h3", SubmittedAt: at.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := s.PMDBSubmissions(ctx)
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("receipts: %v %v", recs, err)
+	}
+	if r := recs["odin.pulsedmedia.com"]; r.Username != "else" || r.RowHash != "h3" || !r.SubmittedAt.Equal(at.Add(time.Hour)) {
+		t.Fatalf("replaced receipt: %+v", r)
+	}
+	if r := recs["thor.pulsedmedia.com"]; r.RowHash != "h2" || !r.SubmittedAt.Equal(at) {
+		t.Fatalf("receipt: %+v", r)
+	}
+	// A receipt whose time cannot be read is no receipt.
+	if _, err := s.db.Exec(`UPDATE pmdb_submissions SET submitted_at='yesterday' WHERE hostname='thor.pulsedmedia.com'`); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := s.PMDBSubmissions(ctx); err != nil || len(recs) != 1 {
+		t.Fatalf("unreadable time: %v %v", recs, err)
+	}
+}
+
+// The catalogue's upload key was retired: a stored one is removed at the
+// first open, plain or sealed, and a sealed store owes one scrub for its
+// bytes (the secrets inventory moves on).
+func TestMigrateDropsPMDBUploadKey(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "t.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetValue(ctx, "pmdb_upload_key", "a-passphrase-of-words"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, err := s.GetValue(ctx, "pmdb_upload_key"); err != nil || v != "" {
+		t.Fatalf("key row after the open: %q %v", v, err)
+	}
+	s.Close()
+
+	// Sealed by a build that still had the key among the secret cells
+	// (inventory 2): the open neither needs to read it nor fails on it.
+	sealed := filepath.Join(t.TempDir(), "s.db")
+	sl := mustSealer(t, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	s, err = Open(sealed, WithSealer(sl))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetValue(ctx, "pmdb_upload_key", sl.Seal("settings.pmdb_upload_key", "a-passphrase-of-words")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetValue(ctx, inventoryKey, "2"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err = Open(sealed, WithSealer(sl))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if v, _ := s.GetValue(ctx, "pmdb_upload_key"); v != "" {
+		t.Fatalf("sealed key row survived: %q", v)
+	}
+	if v, _ := s.GetValue(ctx, inventoryKey); v != inventoryVersion {
+		t.Fatalf("inventory after the open: %q", v)
+	}
+}
+
+// A transfers table from before dst_mode (1.13.0) and move (1.17.0) gains
+// the columns on open; its rows read as mode "" (new) and not a move, and
+// new rows keep theirs.
+func TestMigrateAddsTransferDstMode(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "t.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := strings.Replace(createTransfersSQL, ",\n\tdst_mode TEXT NOT NULL DEFAULT '', move INTEGER NOT NULL DEFAULT 0, move_state TEXT NOT NULL DEFAULT ''", "", 1)
+	if old == createTransfersSQL {
+		t.Fatal("old schema not derived")
+	}
+	for _, q := range []string{"DROP TABLE transfers", old,
+		`INSERT INTO transfers (token, src_box_id, src_endpoint, src_host_key, dst_box_id, dst_endpoint, dst_host_key,
+		src_path, dst_path, phase, created_at) VALUES ('t', 1, 'a', 'k', 2, 'b', 'k', 'x', 'y', 'finished', '2026-01-01T00:00:00Z')`} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.CreateTransfer(ctx, &Transfer{Token: "u", SrcBoxID: 1, DstBoxID: 2, SrcPath: "x", DstPath: "y", DstMode: "replace", Move: true, Phase: "preparing"}); err != nil {
+		t.Fatal(err)
+	}
+	ts, err := s.ListTransfers(ctx)
+	if err != nil || len(ts) != 2 || ts[0].DstMode != "" || ts[0].Move || ts[0].MoveState != "" || ts[1].DstMode != "replace" || !ts[1].Move {
+		t.Fatalf("transfers after migration: %+v %v", ts, err)
+	}
+	// The removal's outcome is part of what a job's life changes.
+	ts[1].Phase, ts[1].RC, ts[1].MoveState = "finished", "0", "left 2"
+	if err := s.SaveTransfer(ctx, ts[1]); err != nil {
+		t.Fatal(err)
+	}
+	if ts, err = s.ListTransfers(ctx); err != nil || ts[1].MoveState != "left 2" {
+		t.Fatalf("move_state after save: %+v %v", ts, err)
+	}
+}
+
+// Resolved alerts are bounded per box by count as well as by age: keys
+// built from box-reported names can be fresh every poll. Active alerts
+// and another box's rows are untouched.
+func TestPruneAlertsBoundsResolvedPerBox(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	a := &Box{Name: "a", Host: "h1", User: "u", Port: 22}
+	b := &Box{Name: "b", Host: "h2", User: "u", Port: 22}
+	for _, bx := range []*Box{a, b} {
+		if err := st.CreateBox(ctx, bx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < maxResolvedPerBox+100; i++ {
+		k := fmt.Sprintf("container:c%d", i)
+		st.RaiseAlert(ctx, a.ID, k, "warn", "x")
+		st.ResolveAlert(ctx, a.ID, k)
+	}
+	st.RaiseAlert(ctx, a.ID, "disk", "warn", "x")
+	st.RaiseAlert(ctx, b.ID, "container:x", "warn", "x")
+	st.ResolveAlert(ctx, b.ID, "container:x")
+	if err := st.PruneAlerts(ctx, 30*24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.ListAlerts(ctx, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aResolved, aActive, bRows int
+	for _, r := range rows {
+		switch {
+		case r.BoxID == b.ID:
+			bRows++
+		case r.Active:
+			aActive++
+		default:
+			aResolved++
+		}
+	}
+	if aResolved != maxResolvedPerBox || aActive != 1 || bRows != 1 {
+		t.Fatalf("after prune: a resolved %d active %d, b rows %d", aResolved, aActive, bRows)
 	}
 }

@@ -63,6 +63,8 @@ jobs:
       # The box-to-box copy tests run the real job scripts locally against
       # rsync and rrsync (Ubuntu's rsync package ships /usr/bin/rrsync);
       # with CI set they fail rather than skip when a tool is missing.
+      # ubuntu-latest carries a current rsync (3.4.1 on 26.04); the boxes'
+      # Debian 12's is covered by the rsync-debian-12 job below.
       - name: Install rsync
         run: sudo apt-get install -y --no-install-recommends rsync
 
@@ -74,6 +76,42 @@ jobs:
       # them.
       - name: Race tests
         run: go test -race ./...
+
+  # The copy scripts against the rsync and rrsync the boxes run, twice:
+  # Debian 12's own 3.2.7 (the bookworm suite, which every PMSS box has
+  # today; fred on PR 162: ubuntu-latest had moved to 3.4.1, so the main
+  # job no longer proved the production version) and the 3.5.0 that
+  # bookworm-security carries since DSA-6282-1 (2026-11), which a box
+  # gets with its next security update. `-t <suite>` makes apt take that
+  # suite's build; the guard checks it did. Only the transfer tests, in a
+  # bookworm container; its own job so a package-mirror hiccup does not
+  # block the required `check`.
+  rsync-debian-12:
+    runs-on: ubuntu-latest
+    container: debian:12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: bookworm
+            want: '^3\.2\.7-'
+          - suite: bookworm-security
+            want: '^3\.[3-9]\..*\+deb12u'
+    steps:
+      - name: Install rsync from ${{ matrix.suite }} and the tools the job scripts use
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            python3 perl util-linux openssh-client procps ca-certificates git
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -t '${{ matrix.suite }}' rsync
+          rsync --version | head -1
+          dpkg-query -W -f '${Version}\n' rsync | grep -q -- '${{ matrix.want }}' || { echo "not the rsync expected from ${{ matrix.suite }}"; dpkg-query -W rsync; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: Transfer tests on this rsync
+        run: go test -run 'Xfer|Transfer|ParseDst' ./internal/collect
 
   # Known-vulnerability scan of what the binary actually links (stdlib
   # included). Its own job, NOT the required `check`: a fresh stdlib advisory

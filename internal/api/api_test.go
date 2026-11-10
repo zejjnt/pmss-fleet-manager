@@ -30,6 +30,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1040,30 +1041,37 @@ func TestSettingsDownloadURL(t *testing.T) {
 func TestSettingsPMDB(t *testing.T) {
 	srv, _ := newTestServer(t)
 	code, body := do(t, srv, "PUT", "/api/settings", `{"pmdb_enabled":true}`, nil)
-	if code != 400 || !strings.Contains(body, "upload key") {
-		t.Fatalf("enable without a key: %d %s", code, body)
+	if code != 400 || !strings.Contains(body, "identifier") {
+		t.Fatalf("enable without an identifier: %d %s", code, body)
 	}
-	code, body = do(t, srv, "PUT", "/api/settings", `{"pmdb_enabled":true,"pmdb_upload_key":" some words that make a passphrase "}`, nil)
-	if code != 200 || strings.Contains(body, "passphrase") || !strings.Contains(body, `"has_pmdb_upload_key":true`) || !strings.Contains(body, `"pmdb_enabled":true`) {
+	code, body = do(t, srv, "PUT", "/api/settings", `{"pmdb_enabled":true,"pmdb_username":" alice "}`, nil)
+	if code != 200 || !strings.Contains(body, `"pmdb_username":"alice"`) || !strings.Contains(body, `"pmdb_enabled":true`) {
 		t.Fatalf("enable: %d %s", code, body)
 	}
-	if code, body = do(t, srv, "PUT", "/api/settings", `{"pmdb_upload_key":"bad\nkey but long enough to pass"}`, nil); code != 400 {
-		t.Fatalf("key with a line break: %d %s", code, body)
+	// The catalogue's own rule for the identifier: no control characters,
+	// at most 64 UTF-16 units (an emoji counts as two).
+	for _, bad := range []string{`"a\tb"`, `"` + strings.Repeat("a", 65) + `"`, `"` + strings.Repeat("\U0001F600", 33) + `"`, `"   "`} {
+		if code, body = do(t, srv, "PUT", "/api/settings", `{"pmdb_username":`+bad+`}`, nil); code != 400 {
+			t.Fatalf("identifier %s: %d %s", bad, code, body)
+		}
 	}
-	if code, body = do(t, srv, "PUT", "/api/settings", `{"pmdb_upload_key":"short"}`, nil); code != 400 || !strings.Contains(body, "too short") {
-		t.Fatalf("short key: %d %s", code, body)
-	}
-	if got := srv.m.Settings(); got.PMDBUploadKey != "some words that make a passphrase" || !got.PMDBEnabled {
+	if got := srv.m.Settings(); got.PMDBUsername != "alice" || !got.PMDBEnabled {
 		t.Fatalf("stored: %+v", got)
 	}
-	if code, _ = do(t, srv, "PUT", "/api/settings", `{"theme":"light"}`, nil); code != 200 || srv.m.Settings().PMDBUploadKey != "some words that make a passphrase" {
-		t.Fatalf("key not kept: %d", code)
+	if code, _ = do(t, srv, "PUT", "/api/settings", `{"theme":"light"}`, nil); code != 200 || srv.m.Settings().PMDBUsername != "alice" {
+		t.Fatalf("identifier not kept: %d", code)
 	}
-	// An empty key on a later save keeps the stored one; the flag removes
-	// it, which switches the integration off with it.
-	code, body = do(t, srv, "PUT", "/api/settings", `{"clear_pmdb_upload_key":true}`, nil)
-	if code != 200 || srv.m.Settings().PMDBUploadKey != "" || srv.m.Settings().PMDBEnabled || !strings.Contains(body, `"has_pmdb_upload_key":false`) || !strings.Contains(body, `"pmdb_enabled":false`) {
-		t.Fatalf("clear: %d %s", code, body)
+	if code, body = do(t, srv, "GET", "/api/settings", "", nil); code != 200 || !strings.Contains(body, `"pmdb_username":"alice"`) {
+		t.Fatalf("identifier is not a secret and comes back: %d %s", code, body)
+	}
+	// Unticking keeps the identifier for next time; clearing it while
+	// enabled is refused.
+	if code, body = do(t, srv, "PUT", "/api/settings", `{"pmdb_username":""}`, nil); code != 400 {
+		t.Fatalf("clear while enabled: %d %s", code, body)
+	}
+	code, body = do(t, srv, "PUT", "/api/settings", `{"pmdb_enabled":false}`, nil)
+	if code != 200 || srv.m.Settings().PMDBUsername != "alice" || srv.m.Settings().PMDBEnabled || !strings.Contains(body, `"pmdb_enabled":false`) {
+		t.Fatalf("untick: %d %s", code, body)
 	}
 	if code, body = do(t, srv, "GET", "/api/pmdb", "", nil); code != 200 || !strings.Contains(body, `"enabled":false`) {
 		t.Fatalf("view: %d %s", code, body)
@@ -1194,6 +1202,7 @@ func TestMonitorOnly(t *testing.T) {
 	srv, st := newTestServer(t)
 	hdr := map[string]string{"Origin": "http://dash.local:8080"}
 	want := []string{
+		"POST " + boxRoute + "/password",
 		"POST " + boxRoute + "/qbt/{action}",
 		"POST " + boxRoute + "/qbt/torrents/{hash}/{action}",
 		"POST " + boxRoute + "/qbt/torrents",
@@ -1223,6 +1232,7 @@ func TestMonitorOnly(t *testing.T) {
 		box + "/rtorrent/torrents/" + h + "/stop?rev=0", box + "/rtorrent/torrents", box + "/rtorrent/discovery",
 		box + "/containers/c1/restart",
 		box + "/transfers?rev=0", box + "/transfers/1/cancel?rev=0",
+		box + "/password?rev=0",
 	}
 	// Off: these reach their handlers (which then fail on the unprobed box,
 	// never with the monitor-only refusal).
@@ -1270,6 +1280,7 @@ func TestBoxWritesNeedRevision(t *testing.T) {
 		box + "/qbt/torrents/" + h + "/stop", box + "/qbt/torrents", box + "/qbt/discovery",
 		box + "/rtorrent/torrents/" + h + "/stop", box + "/rtorrent/torrents", box + "/rtorrent/discovery",
 		box + "/containers/" + cid + "/restart",
+		box + "/password",
 	} {
 		if code, body := do(t, srv, "POST", p, `{}`, hdr); code != 400 || !strings.Contains(body, "rev") {
 			t.Errorf("%s without rev: %d %s", p, code, body)
@@ -1341,5 +1352,94 @@ func TestTransferDirsNeedRevision(t *testing.T) {
 	}
 	if code, body := do(t, srv, "POST", p+"?rev=0", `{"path":"a/../b"}`, hdr); code == 403 || code == 200 {
 		t.Errorf("current rev: %d %s", code, body)
+	}
+}
+
+// Typed-in plan priorities are bounded to systemd's weight scale, stored
+// with the box and shown on its state as manual tiers; the plan page can be
+// read on demand and its listings fill the rest.
+func TestPlanTiers(t *testing.T) {
+	page, err := os.ReadFile(filepath.Join("..", "pmplans", "testdata", "eternal.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(page) }))
+	defer mock.Close()
+	t.Setenv("PMSS_PMPLANS_URL", mock.URL)
+	s, st := newTestServer(t)
+	hdr := map[string]string{"Origin": "http://dash.local:8080", "Content-Type": "application/json"}
+	for _, bad := range []string{`"io_weight":-1`, `"io_weight":10001`, `"cpu_weight":20000`} {
+		if code, body := do(t, s, "POST", "/api/boxes", `{"name":"b","host":"a.example","user":"u","auth_method":"key",`+bad+`}`, hdr); code != 400 {
+			t.Fatalf("%s: %d %s", bad, code, body)
+		}
+	}
+	code, body := do(t, s, "POST", "/api/boxes", `{"name":"b","host":"a.example","user":"u","auth_method":"key","plan":"Seedbox 1TB R5 10G","io_weight":42,"enabled":false}`, hdr)
+	if code != 201 {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	boxes, _ := st.ListBoxes(context.Background())
+	id := boxes[0].ID
+	if boxes[0].IOWeight != 42 || boxes[0].CPUWeight != 0 {
+		t.Fatalf("stored weights: %+v", boxes[0])
+	}
+	// Before the page is read: the typed value shows, the rest waits for
+	// the catalogue.
+	code, body = do(t, s, "GET", fmt.Sprintf("/api/boxes/%d", id), "", nil)
+	if code != 200 || !strings.Contains(body, `"io_weight":42,"io_tier":"Archive","io_source":"manual"`) || !strings.Contains(body, `"lookup":"no-catalogue"`) {
+		t.Fatalf("state before the catalogue: %d %s", code, body)
+	}
+	if code, body = do(t, s, "GET", "/api/plans", "", nil); code != 200 || !strings.Contains(body, `"plans":[]`) || strings.Contains(body, `"fetched_at"`) {
+		t.Fatalf("empty catalogue: %d %s", code, body)
+	}
+	if code, body = do(t, s, "POST", "/api/plans/sync", "", hdr); code != 200 || !strings.Contains(body, `"name":"Seedbox 1TB R5 10G"`) || !strings.Contains(body, `"fetched_at"`) {
+		t.Fatalf("sync: %d %s", code, body)
+	}
+	code, body = do(t, s, "GET", fmt.Sprintf("/api/boxes/%d", id), "", nil)
+	if code != 200 || !strings.Contains(body, `"io_source":"manual"`) || !strings.Contains(body, `"cpu_weight":500,"cpu_tier":"Performance","cpu_source":"catalogue","cores":2,"product":"Seedbox 1TB R5 10G","lookup":"matched"`) {
+		t.Fatalf("state after the catalogue: %d %s", code, body)
+	}
+	// An edit that clears the typed value falls back to the catalogue's.
+	if code, body = put(t, s, st, id, `{"name":"b","host":"a.example","user":"u","auth_method":"key","plan":"Seedbox 1TB R5 10G","io_weight":0,"enabled":false}`, hdr); code != 200 {
+		t.Fatalf("edit: %d %s", code, body)
+	}
+	if code, body = do(t, s, "GET", fmt.Sprintf("/api/boxes/%d", id), "", nil); code != 200 || !strings.Contains(body, `"io_weight":100,"io_tier":"Standard","io_source":"catalogue"`) {
+		t.Fatalf("state after clearing: %d %s", code, body)
+	}
+}
+
+// The password route refuses what it can without the box (400, never
+// quoting what was typed), and waits for the first probe like every action
+// that works on facts read from the box.
+func TestChangePasswordRoute(t *testing.T) {
+	srv, _ := newTestServer(t)
+	hdr := map[string]string{"Origin": "http://dash.local:8080"}
+	b := &store.Box{Name: "x", Host: "x.invalid", User: "u", Port: 22, Enabled: true}
+	if err := srv.m.AddBox(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+	url := fmt.Sprintf("/api/boxes/%d/password?rev=%d", b.ID, b.Revision)
+	const cur, neu = "Curr3nt-secret", "N3w-secret-value"
+	for name, c := range map[string]struct {
+		body string
+		code int
+		say  string
+	}{
+		"short":          {`{"current":"` + cur + `","new":"short","targets":["account"]}`, 400, "at least 8"},
+		"non-ascii":      {`{"current":"` + cur + `","new":"pässwörd-lang","targets":["web"]}`, 400, "printable ASCII"},
+		"no targets":     {`{"current":"` + cur + `","new":"` + neu + `"}`, 400, "at least one"},
+		"unknown target": {`{"new":"` + neu + `","targets":["deluge"]}`, 400, "unknown target"},
+		"no current":     {`{"new":"` + neu + `","targets":["account"]}`, 400, "current password"},
+		"same":           {`{"current":"` + neu + `","new":"` + neu + `","targets":["account"]}`, 400, "is the current one"},
+		"unknown field":  {`{"current":"` + cur + `","new":"` + neu + `","targets":["web"],"note":"` + neu + `"}`, 400, "bad body"},
+		"two values":     {`{"new":"` + neu + `","targets":["web"]} {"new":"` + neu + `"}`, 400, "bad body"},
+		"not probed":     {`{"current":"` + cur + `","new":"` + neu + `","targets":["account","web","qbt"]}`, 409, "not been probed"},
+	} {
+		code, body := do(t, srv, "POST", url, c.body, hdr)
+		if code != c.code || !strings.Contains(body, c.say) {
+			t.Errorf("%s: %d %s", name, code, body)
+		}
+		if strings.Contains(body, cur) || strings.Contains(body, neu) {
+			t.Errorf("%s: the answer quotes a password: %s", name, body)
+		}
 	}
 }

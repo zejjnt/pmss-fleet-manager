@@ -18,12 +18,16 @@ package collect
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"pmss-fleet-manager/internal/sshx"
 )
 
 func TestValidXferPath(t *testing.T) {
@@ -122,8 +126,8 @@ func TestXferCapNoSeparators(t *testing.T) {
 		dir := runCap(t, mode, func(w *os.File) { writeN(t, w, chunk, 200<<20) })
 		var got string
 		if mode == "progress" {
-			got = readFile(t, filepath.Join(dir, "progress"))
-			if len(got) > 513+len(" [truncated]") || !strings.HasSuffix(got, " [truncated]\n") {
+			// Not a progress line, however long: nothing is kept of it.
+			if got = readFile(t, filepath.Join(dir, "progress")); got != "\n" {
 				t.Errorf("progress: %d bytes, %q...", len(got), got[:min(40, len(got))])
 			}
 		} else {
@@ -151,6 +155,37 @@ func TestXferCapProgress(t *testing.T) {
 	}
 	if got := readFile(t, filepath.Join(dir, "skipped")); got != "2\n" {
 		t.Errorf("skipped = %q", got)
+	}
+}
+
+// Existing files kept (mode keep) are counted by the shape of rsync's
+// skip2 lines, conflicts apart; a name over the cap counts for nothing,
+// and no such line ever stands in for the progress (GPT review of the
+// plan: a long "exists" line used to replace it).
+func TestXferCapKeptAndConflicts(t *testing.T) {
+	long := strings.Repeat("d/", 300) + "f"
+	dir := runCap(t, "progress", func(w *os.File) {
+		w.WriteString("     1,234,567  45%   12.34MB/s    0:01:23 (xfr#1, to-chk=5/9)\r")
+		w.WriteString("a.txt exists\n")
+		w.WriteString("sub/b.txt exists (uptodate)\n")
+		w.WriteString("c exists (file change)\n")
+		w.WriteString("d exists (attr change)\n")
+		w.WriteString("e exists (type change)\n")
+		w.WriteString("sub exists (type change)\n")
+		w.WriteString("it exists exists\n")
+		w.WriteString(long + " exists\n")
+		w.WriteString("created directory /x\n")
+		w.WriteString("skipping non-regular file \"link\"\n")
+	})
+	for name, want := range map[string]string{
+		"progress":  "     1,234,567  45%   12.34MB/s    0:01:23 (xfr#1, to-chk=5/9)\n",
+		"kept":      "5\n",
+		"conflicts": "2\n",
+		"skipped":   "1\n",
+	} {
+		if got := readFile(t, filepath.Join(dir, name)); got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
 	}
 }
 
@@ -497,7 +532,7 @@ func TestXferRunnerNoPidNoRc(t *testing.T) {
 	if !j.keyGone(t) {
 		t.Error("key left")
 	}
-	run := xferVars("SRC", "x", "DEST", "u@h:", "PORT", "22", "HKALG", "ecdsa-sha2-nistp256", "SSH", filepath.Join(j.bin, "ssh"))
+	run := xferVars("SRC", "x", "DEST", "u@h:", "PORT", "22", "HKALG", "ecdsa-sha2-nistp256", "SSH", filepath.Join(j.bin, "ssh"), "ROPTS", "")
 	cmd := exec.Command("sh")
 	cmd.Stdin = strings.NewReader(xferVars("TOKEN", j.tok, "KNOWN", "x", "RUNVARS", run) + xferPrelude + xferLaunchScript)
 	cmd.Env = append(append(os.Environ(), "HOME="+j.home), j.env...)
@@ -523,25 +558,56 @@ SSH_ORIGINAL_COMMAND="$*" exec rrsync ` + xferRrsyncOpts + ` "$FAKE_DST"
 `
 
 type localJob struct {
-	home, bin, tok, blob, dst string
-	env                       []string
-	launch                    string // the launch script's answer
+	home, bin, tok, blob, dst, src string
+	env                            []string
+	launch                         string // the launch script's answer
 }
 
 // startLocalJob runs prepare, claim and launch locally, with real rsync
 // and rrsync and a stand-in for ssh; with slow, the stand-in waits before
 // connecting, so the runner is still running when the test acts on it.
+// The destination is a new directory "copy" in the home.
 func startLocalJob(t *testing.T, slow bool, beforeLaunch ...func(jobDir string)) localJob {
+	t.Helper()
+	return startLocalJobTo(t, xferModeNew, "copy", slow, nil, beforeLaunch...)
+}
+
+// startLocalJobTo is startLocalJob with the destination mode and path
+// chosen; prepare, if given, fills the home (an existing destination,
+// say) before the claim.
+func startLocalJobTo(t *testing.T, mode, dstPath string, slow bool, prepare func(home string), beforeLaunch ...func(jobDir string)) localJob {
+	t.Helper()
+	return startLocalJobOpts(t, localOpts{mode: mode, dst: dstPath, slow: slow, prepare: prepare, beforeLaunch: beforeLaunch})
+}
+
+// localOpts shapes a local job: the destination mode and path, a move,
+// a slow stand-in ssh, a home filled before the claim, a source without
+// its symlink, hooks run before the launch.
+type localOpts struct {
+	mode, dst    string
+	slow, move   bool
+	noLink       bool
+	prepare      func(home string)
+	beforeLaunch []func(jobDir string)
+}
+
+func startLocalJobOpts(t *testing.T, o localOpts) localJob {
 	t.Helper()
 	needTools(t, "perl", "flock", "rrsync", "rsync", "ssh-keygen", "setsid", "mkfifo")
 	home := t.TempDir()
+	mode, dstPath, slow, prepare, beforeLaunch := o.mode, o.dst, o.slow, o.prepare, o.beforeLaunch
+	if prepare != nil {
+		prepare(home)
+	}
 	bin := t.TempDir()
 	os.WriteFile(filepath.Join(bin, "ssh"), []byte(fakeSSH), 0o700)
 	src := filepath.Join(home, "src dir")
 	os.MkdirAll(filepath.Join(src, "sub"), 0o700)
 	os.WriteFile(filepath.Join(src, `it's "q".txt`), []byte("hello"), 0o600)
 	os.WriteFile(filepath.Join(src, "sub", "big"), bytes.Repeat([]byte("z"), 3<<20), 0o600)
-	os.Symlink("/etc/passwd", filepath.Join(src, "link"))
+	if !o.noLink {
+		os.Symlink("/etc/passwd", filepath.Join(src, "link"))
+	}
 	tok := "0123456789abcdef0123456789abcdef"
 	env := []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")}
 	if slow {
@@ -553,18 +619,25 @@ func startLocalJob(t *testing.T, slow bool, beforeLaunch ...func(jobDir string))
 		t.Fatalf("prepare: %s", out)
 	}
 	blob := strings.Fields(xferField(lines, "PUB"))[1]
-	out = runJobScript(t, home, xferVars("TOKEN", tok, "DST", "copy", "BLOB", blob), xferDstClaimScript+xferKeyAddScript, env...)
-	dst := xferField(strings.Split(out, "\n"), "DST")
+	out = runJobScript(t, home, xferVars("TOKEN", tok, "DST", dstPath, "BLOB", blob, "MODE", mode), xferDstClaimScript+xferKeyAddScript, env...)
+	dst, created, err := parseDstClaim(strings.Split(out, "\n"))
+	if err != nil || created != (mode == xferModeNew) {
+		t.Fatalf("claim: %v created=%v\n%s", err, created, out)
+	}
 	env = append(env, "FAKE_DST="+dst)
 	for _, f := range beforeLaunch {
 		f(filepath.Join(home, xferJobDir, tok))
 	}
-	run := xferVars("SRC", src, "DEST", "u@example.invalid:", "PORT", "22", "HKALG", "ecdsa-sha2-nistp256", "SSH", filepath.Join(bin, "ssh"))
+	mv := "0"
+	if o.move {
+		mv = "1"
+	}
+	run := xferVars("SRC", src, "DEST", "u@example.invalid:", "PORT", "22", "HKALG", "ecdsa-sha2-nistp256", "SSH", filepath.Join(bin, "ssh"), "ROPTS", xferRsyncOpts(mode), "MOVE", mv)
 	out = runJobScript(t, home, xferVars("TOKEN", tok, "KNOWN", "example.invalid ecdsa-sha2-nistp256 AAAA", "RUNVARS", run), xferLaunchScript, env...)
 	if !strings.Contains(out, "LAUNCHED") && len(beforeLaunch) == 0 {
 		t.Fatalf("launch: %s", out)
 	}
-	j := localJob{home: home, bin: bin, tok: tok, blob: blob, dst: dst, env: env, launch: out}
+	j := localJob{home: home, bin: bin, tok: tok, blob: blob, dst: dst, src: src, env: env, launch: out}
 	t.Cleanup(func() { // never leave a runner behind
 		if pid := strings.TrimSpace(readFileOr(filepath.Join(home, xferJobDir, tok, "pid"))); pid != "" {
 			exec.Command("kill", "-KILL", "--", "-"+pid).Run()
@@ -574,6 +647,20 @@ func startLocalJob(t *testing.T, slow bool, beforeLaunch ...func(jobDir string))
 }
 
 func readFileOr(p string) string { b, _ := os.ReadFile(p); return string(b) }
+
+// procGone: pid has exited. A zombie counts: in a container whose PID 1
+// does not reap (GitHub's job containers run under tail -f), a killed
+// orphan keeps its /proc entry, state Z, until something waits for it.
+func procGone(pid string) bool {
+	b, err := os.ReadFile("/proc/" + pid + "/stat")
+	if err != nil {
+		return true
+	}
+	// "pid (comm) S ..."; comm may hold spaces or parens, so take the
+	// state after the last ')'.
+	i := strings.LastIndexByte(string(b), ')')
+	return i < 0 || i+2 >= len(b) || b[i+2] == 'Z'
+}
 
 func (j localJob) status(t *testing.T) xferLive {
 	t.Helper()
@@ -606,14 +693,14 @@ func TestXferRunnerLocal(t *testing.T) {
 	l := j.waitStatus(t, func(l xferLive) bool { return l.rc != "" })
 	// Launching again, after the runner ended and deleted its key, is
 	// still a no-op: the started marker is checked first.
-	run := xferVars("SRC", "x", "DEST", "u@h:", "PORT", "22", "HKALG", "ecdsa-sha2-nistp256")
+	run := xferVars("SRC", "x", "DEST", "u@h:", "PORT", "22", "HKALG", "ecdsa-sha2-nistp256", "ROPTS", "")
 	if out := runJobScript(t, j.home, xferVars("TOKEN", j.tok, "KNOWN", "x", "RUNVARS", run), xferLaunchScript, j.env...); !strings.Contains(out, "LAUNCHED already") {
 		t.Errorf("relaunch: %s", out)
 	}
 	if l.rc != "0" || l.skipped != 1 || xferDecide(xferRunning, l, false) != xferFinished {
 		t.Fatalf("status: %+v", l)
 	}
-	if res := xferResult(xferFinished, l); !strings.HasPrefix(res, "copied 3.0 MiB in 2 files; 1 symlinks") {
+	if res := xferResult(xferFinished, l, false); !strings.HasPrefix(res, "copied 3.0 MiB in 2 files; 1 symlinks") {
 		t.Errorf("result %q", res)
 	}
 	if !j.keyGone(t) {
@@ -659,20 +746,17 @@ func TestXferRunnerCancel(t *testing.T) {
 	}
 	// The trap writes rc just before the runner exits: wait for both.
 	l := j.waitStatus(t, func(l xferLive) bool { return l.rc != "" && !l.alive })
-	if l.rc != "cancelled" || xferDecide(xferRunning, l, true) != xferFinished || xferResult(xferFinished, l) != "cancelled" {
-		t.Fatalf("after cancel: %+v %q", l, xferResult(xferFinished, l))
+	if l.rc != "cancelled" || xferDecide(xferRunning, l, true) != xferFinished || xferResult(xferFinished, l, false) != "cancelled" {
+		t.Fatalf("after cancel: %+v %q", l, xferResult(xferFinished, l, false))
 	}
 	if !j.keyGone(t) {
 		t.Error("key left after cancel")
 	}
 	if sshPid != "" {
-		for i := 0; i < 40; i++ {
-			if _, err := os.Stat("/proc/" + sshPid); os.IsNotExist(err) {
-				break
-			}
+		for i := 0; i < 40 && !procGone(sshPid); i++ {
 			time.Sleep(50 * time.Millisecond)
 		}
-		if _, err := os.Stat("/proc/" + sshPid); err == nil {
+		if !procGone(sshPid) {
 			t.Error("the transport process survived the cancel")
 		}
 	}
@@ -703,7 +787,7 @@ func TestXferRunnerInterrupted(t *testing.T) {
 	if got := xferDecide(xferRunning, l, false); got != xferInterrupted {
 		t.Fatalf("decided %s", got)
 	}
-	if res := xferResult(xferInterrupted, l); !strings.HasPrefix(res, "interrupted: the runner ended without a result") {
+	if res := xferResult(xferInterrupted, l, false); !strings.HasPrefix(res, "interrupted: the runner ended without a result") {
 		t.Errorf("result %q", res)
 	}
 	if j.keyGone(t) {
@@ -794,7 +878,7 @@ func TestXferLaunchVars(t *testing.T) {
 		// negotiated with SHA-2 signatures, never SHA-1 (fred on PR 142).
 		{"ssh-rsa AAAAB3", "h", 22, "h ssh-rsa AAAAB3", "rsa-sha2-512,rsa-sha2-256"},
 	} {
-		v, err := xferLaunchVars(strings.Repeat("a", 32), "/home/u/src", xferDest{User: "u", Host: c.host, Port: c.port, HostKey: c.key})
+		v, err := xferLaunchVars(strings.Repeat("a", 32), "/home/u/src", xferDest{User: "u", Host: c.host, Port: c.port, HostKey: c.key}, xferModeNew, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -802,12 +886,535 @@ func TestXferLaunchVars(t *testing.T) {
 			t.Errorf("%s: %s", c.key, v)
 		}
 	}
-	if _, err := xferLaunchVars("t", "s", xferDest{HostKey: ""}); err == nil {
+	if _, err := xferLaunchVars("t", "s", xferDest{HostKey: ""}, xferModeNew, false); err == nil {
 		t.Error("no pinned key accepted")
 	}
-	if _, err := xferLaunchVars("t", "s", xferDest{HostKey: "BAD;TYPE AAAA"}); err == nil {
+	if _, err := xferLaunchVars("t", "s", xferDest{HostKey: "BAD;TYPE AAAA"}, xferModeNew, false); err == nil {
 		t.Error("odd key type accepted")
 	}
 }
 
 func ptr(s string) *string { return &s }
+
+// runClaim runs the claim script and returns its output, refusal or not.
+func runClaim(t *testing.T, home, vars, script string) string {
+	t.Helper()
+	cmd := exec.Command("sh")
+	cmd.Stdin = strings.NewReader(vars + xferPrelude + script)
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	out, _ := cmd.CombinedOutput()
+	return string(out)
+}
+
+// An existing destination (modes keep and replace) is answered DIR, never
+// DST, and refused when it is not a writable directory inside the home,
+// is or touches the home, ~/.ssh or the control directory, or holds a
+// symlink anywhere (a link already there is a way out of the directory
+// for a source that turned hostile). The scan fails closed.
+func TestXferDstClaimExisting(t *testing.T) {
+	needTools(t, "rrsync", "timeout")
+	home := t.TempDir()
+	tok := "0123456789abcdef0123456789abcdef"
+	for _, d := range []string{"data/sub", "withlink/sub", ".config/pmss-fleet-manager", ".ssh", "unreadable/sub", "keyed"} {
+		os.MkdirAll(filepath.Join(home, d), 0o700)
+	}
+	os.WriteFile(filepath.Join(home, "data", "f"), []byte("x"), 0o600)
+	os.WriteFile(filepath.Join(home, "file"), []byte("x"), 0o600)
+	os.Symlink("f", filepath.Join(home, "withlink", "sub", "l"))
+	os.MkdirAll(filepath.Join(home, "hardlinked", "sub"), 0o700)
+	os.Link(filepath.Join(home, "file"), filepath.Join(home, "hardlinked", "sub", "notes.txt")) // its other name is outside the folder
+	os.MkdirAll(filepath.Join(home, "innerlinks", "dl"), 0o700)
+	os.MkdirAll(filepath.Join(home, "innerlinks", "lib"), 0o700)
+	os.WriteFile(filepath.Join(home, "innerlinks", "dl", "ep1.mkv"), []byte("x"), 0o600)
+	os.Link(filepath.Join(home, "innerlinks", "dl", "ep1.mkv"), filepath.Join(home, "innerlinks", "lib", "ep1.mkv")) // a seedbox library: both names inside
+	os.Link(filepath.Join(home, "innerlinks", "dl", "ep1.mkv"), filepath.Join(home, "innerlinks", "lib", "ep1 again.mkv"))
+	os.Symlink(t.TempDir(), filepath.Join(home, "outlink"))
+	os.Symlink("data", filepath.Join(home, "inlink"))
+	os.Chmod(filepath.Join(home, "unreadable", "sub"), 0)
+	t.Cleanup(func() { os.Chmod(filepath.Join(home, "unreadable", "sub"), 0o700) })
+	for _, c := range []struct{ dst, mode, want string }{
+		{"data", "keep", "DIR " + home + "/data\n"},
+		{"data/", "replace", "DIR " + home + "/data\n"},
+		{"data/sub", "keep", "DIR " + home + "/data/sub\n"},
+		{"inlink", "keep", "DIR " + home + "/data\n"}, // a symlink leaf resolving inside the home
+		{"missing", "keep", "ERR destination folder does not exist"},
+		{"file", "keep", "ERR destination is not a directory"},
+		{".", "keep", "ERR destination is your whole home directory"},
+		{".config", "keep", "ERR destination is, contains or lies inside " + home + "/.config/pmss-fleet-manager"},
+		{".config/pmss-fleet-manager", "replace", "ERR destination is, contains or lies inside"},
+		{".ssh", "keep", "ERR destination is, contains or lies inside " + home + "/.ssh"},
+		{"outlink", "keep", "ERR destination is not inside your home directory"},
+		{"withlink", "keep", "ERR the folder contains symlinks"},
+		{"hardlinked", "keep", "ERR a file in the folder has another name outside it"},
+		{"hardlinked", "replace", "ERR a file in the folder has another name outside it"},
+		{"innerlinks", "keep", "DIR " + home + "/innerlinks\n"}, // hard links whose names all lie inside pass
+		{"innerlinks/lib", "keep", "ERR a file in the folder has another name outside it"},
+		{"unreadable", "keep", "ERR could not check the folder for links: find:"},
+		{"data", "new", "ERR destination already exists"},
+		{"newdir", "keep", "ERR destination folder does not exist"},
+		{"newdir", "new", "DST " + home + "/newdir\n"},
+		{"data", "merge", "ERR bad destination mode"},
+	} {
+		if c.dst == "unreadable" && os.Getuid() == 0 {
+			continue
+		}
+		out := runClaim(t, home, xferVars("TOKEN", tok, "DST", c.dst, "MODE", c.mode), xferDstClaimScript)
+		if !strings.Contains(out, c.want) {
+			t.Errorf("%s (%s): got %q, want %q", c.dst, c.mode, out, c.want)
+		}
+		if c.mode != "new" && strings.Contains(out, "DST ") {
+			t.Errorf("%s (%s): an existing directory answered as created: %s", c.dst, c.mode, out)
+		}
+	}
+	for _, d := range []string{"missing", "newdir/x"} {
+		if _, err := os.Lstat(filepath.Join(home, d)); !os.IsNotExist(err) {
+			t.Errorf("%s created", d)
+		}
+	}
+	// The scan's own bound, apart from the script deadline: a walk that
+	// does not finish refuses, it does not pass.
+	slow := strings.Replace(xferDstClaimScript, `timeout `+xferScanTimeout+` find "$d" \( -type l -printf 'l\n' \) -o \( -type f -links +1 -printf '%D %i %n\n' \)`, `timeout 0.1 sleep 5`, 1)
+	if slow == xferDstClaimScript {
+		t.Fatal("scan command not found in the script")
+	}
+	if out := runClaim(t, home, xferVars("TOKEN", tok, "DST", "data", "MODE", "keep"), slow); !strings.Contains(out, "ERR could not finish checking the folder for links within "+xferScanTimeout+" s") {
+		t.Errorf("timeout: %s", out)
+	}
+	// The key line names the existing directory, with the usual options.
+	out := runJobScript(t, home, xferVars("TOKEN", tok, "DST", "keyed", "BLOB", testBlob, "MODE", "keep"), xferDstClaimScript+xferKeyAddScript)
+	if line := xferField(strings.Split(out, "\n"), "KEYLINE"); !strings.Contains(line, `command="`+xferRrsync+` `+xferRrsyncOpts+` '`+home+`/keyed'" ssh-ed25519 `+testBlob) {
+		t.Errorf("key line %q", line)
+	}
+}
+
+func TestParseDstClaim(t *testing.T) {
+	for _, c := range []struct {
+		lines   []string
+		dir     string
+		created bool
+		ok      bool
+	}{
+		{[]string{"KEYLINE x", "DST /h/new"}, "/h/new", true, true},
+		{[]string{"DIR /h/data", "KEYLINE x"}, "/h/data", false, true},
+		{[]string{"DST /h/new", "DIR /h/data"}, "", false, false},
+		{[]string{"DIR /h/a", "DIR /h/b"}, "", false, false},
+		{[]string{"DIR rel"}, "", false, false},
+		{[]string{"DIR /h/a\x01"}, "", false, false},
+		{[]string{"DIR /h/\xff"}, "", false, false},
+		{[]string{"ERR nope"}, "", false, false},
+		{nil, "", false, false},
+	} {
+		dir, created, err := parseDstClaim(c.lines)
+		if dir != c.dir || created != c.created || (err == nil) != c.ok {
+			t.Errorf("%q: %q %v %v", c.lines, dir, created, err)
+		}
+	}
+}
+
+// TestXferRrsyncHostilePreexistingLink: rrsync -munge covers links the
+// copy writes, not one already in the directory. With a link there, a
+// hostile source names its parent as --partial-dir (a relative one that
+// rrsync cannot resolve, it is per file) and cuts the transfer: the
+// partial file, named like the destination file, lands through the link
+// in ~/.ssh (reproduced against rsync/rrsync 3.4.1; --backup-dir and a
+// linked directory in the tree are replaced by real directories instead).
+// That is why an existing destination holding any symlink is refused at
+// the claim.
+func TestXferRrsyncHostilePreexistingLink(t *testing.T) {
+	needTools(t, "rrsync", "rsync")
+	home, bin, seed := t.TempDir(), t.TempDir(), t.TempDir()
+	dst := filepath.Join(home, "data")
+	os.MkdirAll(filepath.Join(dst, "x"), 0o700)
+	os.Mkdir(filepath.Join(home, ".ssh"), 0o700)
+	ak := filepath.Join(home, ".ssh", "authorized_keys")
+	os.WriteFile(ak, []byte("ORIGINAL\n"), 0o600)
+	os.Symlink("../../.ssh", filepath.Join(dst, "x", "pd"))
+	os.WriteFile(filepath.Join(bin, "ssh"), []byte(fakeSSH), 0o700)
+	env := append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "FAKE_DST="+dst)
+	os.MkdirAll(filepath.Join(seed, "x"), 0o700)
+	os.WriteFile(filepath.Join(seed, "x", "authorized_keys"), append([]byte("ssh-ed25519 ATTACKER\n"), bytes.Repeat([]byte("x"), 20<<20)...), 0o600)
+	cmd := exec.Command("rsync", "-rt", "--partial-dir=pd", "--bwlimit=2000", "-e", "ssh", "--", seed+"/", "u@h:")
+	cmd.Env = env
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Second)
+	cmd.Process.Kill()
+	cmd.Wait()
+	if got := readFile(t, ak); !strings.HasPrefix(got, "ssh-ed25519 ATTACKER\n") {
+		t.Logf("this rsync/rrsync did not write through the link (authorized_keys %q); the refusal below is still required", got)
+	}
+	out := runClaim(t, home, xferVars("TOKEN", "0123456789abcdef0123456789abcdef", "DST", "data", "MODE", "keep"), xferDstClaimScript)
+	if !strings.Contains(out, "ERR the folder contains symlinks") {
+		t.Errorf("claim: %s", out)
+	}
+}
+
+// TestXferRrsyncHostileInplaceHardLink: a regular file in the destination
+// folder with a second name outside it (a hard link already there) is the
+// same file; rrsync -wo -no-del -munge does not stop a hostile source's
+// --inplace, which writes the shared inode and so the outside name
+// (reproduced against rsync/rrsync 3.5.0 by both 2026-11 audits; the
+// dashboard's own copy replaces by rename and never does). That is why the
+// claim refuses a file with a name outside the folder like a symlink.
+func TestXferRrsyncHostileInplaceHardLink(t *testing.T) {
+	needTools(t, "rrsync", "rsync")
+	home, bin, seed := t.TempDir(), t.TempDir(), t.TempDir()
+	dst := filepath.Join(home, "data")
+	os.MkdirAll(dst, 0o700)
+	outside := filepath.Join(home, "outside.txt")
+	os.WriteFile(outside, []byte("ORIGINAL\n"), 0o600)
+	if err := os.Link(outside, filepath.Join(dst, "notes.txt")); err != nil {
+		t.Skip("no hard links here:", err)
+	}
+	old := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC) // differs from the source's, so rsync's quick check transfers it
+	os.Chtimes(outside, old, old)
+	os.WriteFile(filepath.Join(bin, "ssh"), []byte(fakeSSH), 0o700)
+	env := append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "FAKE_DST="+dst)
+	os.WriteFile(filepath.Join(seed, "notes.txt"), []byte("ATTACKER\n"), 0o600)
+	cmd := exec.Command("rsync", "-rt", "--inplace", "-e", "ssh", "--", seed+"/", "u@h:")
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Logf("rsync --inplace through rrsync: %v %s", err, out)
+	}
+	if got := readFile(t, outside); got != "ATTACKER\n" {
+		t.Logf("this rsync/rrsync did not write through the hard link (outside.txt %q); the refusal below is still required", got)
+	}
+	for _, mode := range []string{"keep", "replace"} {
+		out := runClaim(t, home, xferVars("TOKEN", "0123456789abcdef0123456789abcdef", "DST", "data", "MODE", mode), xferDstClaimScript)
+		if !strings.Contains(out, "ERR a file in the folder has another name outside it") {
+			t.Errorf("claim (%s): %s", mode, out)
+		}
+	}
+	// The same file linked a second time inside the folder still has a
+	// name outside; moving the outside name in makes the folder whole.
+	os.Link(outside, filepath.Join(dst, "again.txt"))
+	if out := runClaim(t, home, xferVars("TOKEN", "0123456789abcdef0123456789abcdef", "DST", "data", "MODE", "keep"), xferDstClaimScript); !strings.Contains(out, "ERR a file in the folder has another name outside it") {
+		t.Errorf("claim with two inside names of three: %s", out)
+	}
+	os.Rename(outside, filepath.Join(dst, "moved-in.txt"))
+	if out := runClaim(t, home, xferVars("TOKEN", "0123456789abcdef0123456789abcdef", "DST", "data", "MODE", "keep"), xferDstClaimScript); !strings.HasPrefix(out, "DIR ") {
+		t.Errorf("claim with all names inside: %s", out)
+	}
+}
+
+// TestXferScanStopsAtErrors: the status script copies the job's errors
+// file after "--errors"; a line there that starts with "ERR " is rsync's
+// stderr (the destination's transport can write it), not a refusal, and
+// the recorded rc still finishes the job. A refusal before the marker
+// still is one.
+func TestXferScanStopsAtErrors(t *testing.T) {
+	needTools(t, "flock")
+	home := t.TempDir()
+	tok := "0123456789abcdef0123456789abcdef"
+	j := filepath.Join(home, xferJobDir, tok)
+	os.MkdirAll(filepath.Join(j, "started"), 0o700)
+	os.WriteFile(filepath.Join(j, "pid"), []byte("2147483646\n"), 0o600) // no such process
+	os.WriteFile(filepath.Join(j, "rc"), []byte("0\n"), 0o600)
+	os.WriteFile(filepath.Join(j, "errors.count"), []byte("1\n"), 0o600)
+	os.WriteFile(filepath.Join(j, "errors"), []byte("ERR forged by destination transport\n"), 0o600)
+	cmd := exec.Command("sh")
+	cmd.Stdin = strings.NewReader(xferVars("TOKEN", tok) + xferPrelude + xferStatusScript)
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("status script: %v\n%s", err, out)
+	}
+	lines, err := xferScan(out, nil, nil)
+	if err != nil {
+		t.Fatalf("a copied ERR line became a refusal: %v\n%s", err, out)
+	}
+	l := parseXferStatus(strings.Join(lines, "\n"))
+	if l.rc != "0" || l.errors != "ERR forged by destination transport" || xferDecide(xferRunning, l, false) != xferFinished {
+		t.Errorf("status: %+v -> %s", l, xferDecide(xferRunning, l, false))
+	}
+	// The script's own refusal, which comes before any marker.
+	cmd = exec.Command("sh")
+	cmd.Stdin = strings.NewReader(xferVars("TOKEN", "nothex") + xferPrelude + xferStatusScript)
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	out, _ = cmd.Output()
+	var ref *xferRefusal
+	if _, err := xferScan(out, nil, nil); !errors.As(err, &ref) {
+		t.Errorf("a bad token must refuse: %v\n%s", err, out)
+	}
+	// ERR after the marker in a hand-built answer, and the marker alone.
+	if _, err := xferScan([]byte("rc=1\n--errors\nERR x\n"), nil, nil); err != nil {
+		t.Errorf("got %v", err)
+	}
+	if _, err := xferScan([]byte("ERR real\n--errors\nERR x\n"), nil, nil); !errors.As(err, &ref) || ref.msg != "real" {
+		t.Errorf("got %v", err)
+	}
+	// Through xferRun itself: a client with no transport answers the
+	// error, not a refusal.
+	if _, err := xferRun(context.Background(), &sshx.Client{}, xferVars("TOKEN", tok), xferStatusScript); err == nil || errors.As(err, &ref) {
+		t.Errorf("no transport: %v", err)
+	}
+}
+
+func mtimeOf(t *testing.T, p string) time.Time {
+	t.Helper()
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.ModTime()
+}
+
+// Mode keep into an existing directory: a file already there is kept
+// whatever its content, missing files arrive, destination-only files
+// stay, and the kept count is reported.
+func TestXferRunnerKeep(t *testing.T) {
+	j := startLocalJobTo(t, xferModeKeep, "data", false, func(home string) {
+		os.MkdirAll(filepath.Join(home, "data"), 0o700)
+		os.WriteFile(filepath.Join(home, "data", `it's "q".txt`), []byte("OLD"), 0o600)
+		os.WriteFile(filepath.Join(home, "data", "extra.txt"), []byte("mine"), 0o600)
+	})
+	l := j.waitStatus(t, func(l xferLive) bool { return l.rc != "" })
+	if l.rc != "0" || l.kept != 1 || l.conflicts != 0 || l.skipped != 1 {
+		t.Fatalf("status: %+v", l)
+	}
+	if res := xferResult(xferFinished, l, false); !strings.Contains(res, "; 1 existing files kept") {
+		t.Errorf("result %q", res)
+	}
+	for name, want := range map[string]string{`it's "q".txt`: "OLD", "extra.txt": "mine"} {
+		if got := readFile(t, filepath.Join(j.dst, name)); got != want {
+			t.Errorf("%s = %q", name, got)
+		}
+	}
+	if fi, err := os.Stat(filepath.Join(j.dst, "sub", "big")); err != nil || fi.Size() != 3<<20 {
+		t.Errorf("missing file not copied: %v", err)
+	}
+	if !j.keyGone(t) {
+		t.Error("key left")
+	}
+}
+
+// Mode keep where everything exists already: nothing is written and the
+// directory's own timestamp is left alone (-O), not set to the source's;
+// a file meeting a directory of its name, or the reverse, is a conflict
+// counted apart from kept files. Both are left as they are; a source
+// directory meeting a file still has its contents fail, so the run ends
+// partial (rsync 23), which the result says along with the counts.
+func TestXferRunnerKeepConflictsAndTimes(t *testing.T) {
+	old := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	j := startLocalJobTo(t, xferModeKeep, "data", false, func(home string) {
+		os.MkdirAll(filepath.Join(home, "data", `it's "q".txt`), 0o700) // a directory where the source has a file
+		os.WriteFile(filepath.Join(home, "data", "sub"), []byte("a file where the source has a directory"), 0o600)
+		os.Chtimes(filepath.Join(home, "data"), old, old)
+	})
+	l := j.waitStatus(t, func(l xferLive) bool { return l.rc != "" })
+	if l.rc != "23" || l.kept != 0 || l.conflicts != 2 {
+		t.Fatalf("status: %+v", l)
+	}
+	if res := xferResult(xferFinished, l, false); !strings.HasPrefix(res, "partial: some files could not be transferred; ") || !strings.Contains(res, "; 2 name conflicts (a file against a folder) skipped — ") {
+		t.Errorf("result %q", res)
+	}
+	if fi, _ := os.Stat(filepath.Join(j.dst, `it's "q".txt`)); fi == nil || !fi.IsDir() {
+		t.Error("directory replaced by the source's file")
+	}
+	if got := readFile(t, filepath.Join(j.dst, "sub")); got != "a file where the source has a directory" {
+		t.Errorf("file replaced by the source's directory: %q", got)
+	}
+	if got := mtimeOf(t, j.dst); !got.Equal(old) {
+		t.Errorf("directory mtime changed to %v", got)
+	}
+}
+
+// Mode replace: a file that differs is replaced, one that matches in
+// size and time is left alone, destination-only files stay, a file gives
+// way to the source's directory of that name and an empty directory to
+// the source's file. (A hard-linked destination file no longer reaches
+// the runner: the claim refuses the folder.)
+func TestXferRunnerReplace(t *testing.T) {
+	j := startLocalJobTo(t, xferModeReplace, "data", false, func(home string) {
+		os.MkdirAll(filepath.Join(home, "src dir"), 0o700)
+		os.WriteFile(filepath.Join(home, "src dir", "shared"), []byte("NEW SHARED"), 0o600)
+		os.MkdirAll(filepath.Join(home, "data", `it's "q".txt`), 0o700) // empty directory vs source file
+		os.WriteFile(filepath.Join(home, "data", "sub"), []byte("file vs source directory"), 0o600)
+		os.WriteFile(filepath.Join(home, "data", "extra.txt"), []byte("mine"), 0o600)
+		os.WriteFile(filepath.Join(home, "data", "link"), []byte("a file where the source has a symlink"), 0o600)
+		os.WriteFile(filepath.Join(home, "data", "shared"), []byte("OLD SHARED"), 0o600)
+		old := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC) // same size as the source's: the time must differ
+		os.Chtimes(filepath.Join(home, "data", "shared"), old, old)
+	})
+	l := j.waitStatus(t, func(l xferLive) bool { return l.rc != "" })
+	if l.rc != "0" || l.kept != 0 || l.conflicts != 0 || l.skipped != 1 {
+		t.Fatalf("status: %+v", l)
+	}
+	for name, want := range map[string]string{`it's "q".txt`: "hello", "extra.txt": "mine", "shared": "NEW SHARED", "link": "a file where the source has a symlink"} {
+		if got := readFile(t, filepath.Join(j.dst, name)); got != want {
+			t.Errorf("%s = %q", name, got)
+		}
+	}
+	if fi, err := os.Stat(filepath.Join(j.dst, "sub", "big")); err != nil || fi.Size() != 3<<20 {
+		t.Errorf("sub did not become the source's directory: %v", err)
+	}
+}
+
+// Mode replace, a non-empty directory where the source has a file: that
+// item fails (rsync 23, partial), the rest of the copy arrives, and
+// nothing of the directory is removed.
+func TestXferRunnerReplaceNonEmptyConflict(t *testing.T) {
+	j := startLocalJobTo(t, xferModeReplace, "data", false, func(home string) {
+		os.MkdirAll(filepath.Join(home, "data", `it's "q".txt`, "inner"), 0o700)
+		os.WriteFile(filepath.Join(home, "data", `it's "q".txt`, "inner", "keepme"), []byte("k"), 0o600)
+	})
+	l := j.waitStatus(t, func(l xferLive) bool { return l.rc != "" })
+	if l.rc != "23" {
+		t.Fatalf("status: %+v", l)
+	}
+	if res := xferResult(xferFinished, l, false); !strings.HasPrefix(res, "partial: some files could not be transferred") {
+		t.Errorf("result %q", res)
+	}
+	if got := readFile(t, filepath.Join(j.dst, `it's "q".txt`, "inner", "keepme")); got != "k" {
+		t.Errorf("non-empty directory touched: %q", got)
+	}
+	if fi, err := os.Stat(filepath.Join(j.dst, "sub", "big")); err != nil || fi.Size() != 3<<20 {
+		t.Errorf("the rest did not arrive: %v", err)
+	}
+}
+
+// A move: the copy runs as ever, then the source's files go and the
+// folders they leave empty; the symlink, never copied, stays with its
+// folder, and the result counts it. The copy's key is gone like any job's.
+func TestXferRunnerMove(t *testing.T) {
+	j := startLocalJobOpts(t, localOpts{mode: xferModeNew, dst: "copy", move: true})
+	l := j.waitStatus(t, func(l xferLive) bool { return l.rc != "" })
+	if l.rc != "0" || l.stage != "remove" || l.move != "left 1" || l.skipped != 1 || l.removeErr != "" {
+		t.Fatalf("status: %+v", l)
+	}
+	if res := xferResult(xferFinished, l, true); !strings.HasPrefix(res, "moved: copied; 1 entries left in the source folder (symlinks and special files, which are never copied; ") || !strings.Contains(res, "; 3.0 MiB in 2 files; 1 symlinks or special files skipped") {
+		t.Errorf("result %q", res)
+	}
+	if readFile(t, filepath.Join(j.dst, `it's "q".txt`)) != "hello" {
+		t.Error("file not copied")
+	}
+	if fi, err := os.Stat(filepath.Join(j.dst, "sub", "big")); err != nil || fi.Size() != 3<<20 {
+		t.Errorf("big file not copied: %v", err)
+	}
+	for _, p := range []string{`it's "q".txt`, "sub/big", "sub"} {
+		if _, err := os.Lstat(filepath.Join(j.src, p)); !os.IsNotExist(err) {
+			t.Errorf("%s left in the source", p)
+		}
+	}
+	if target, err := os.Readlink(filepath.Join(j.src, "link")); err != nil || target != "/etc/passwd" {
+		t.Errorf("the symlink should stay untouched: %q %v", target, err)
+	}
+	if !j.keyGone(t) {
+		t.Error("key left")
+	}
+}
+
+// A source of regular files only is removed entirely.
+func TestXferRunnerMoveAll(t *testing.T) {
+	j := startLocalJobOpts(t, localOpts{mode: xferModeNew, dst: "copy", move: true, noLink: true})
+	l := j.waitStatus(t, func(l xferLive) bool { return l.rc != "" })
+	if l.rc != "0" || l.move != "moved" {
+		t.Fatalf("status: %+v", l)
+	}
+	if res := xferResult(xferFinished, l, true); res != "moved: copied and the source folder removed; 3.0 MiB in 2 files" {
+		t.Errorf("result %q", res)
+	}
+	if _, err := os.Lstat(j.src); !os.IsNotExist(err) {
+		t.Error("source folder left")
+	}
+	if readFile(t, filepath.Join(j.dst, `it's "q".txt`)) != "hello" {
+		t.Error("file not copied")
+	}
+}
+
+// A move whose copy did not end clean (here mode replace against a
+// non-empty directory, rsync 23) removes nothing and says so.
+func TestXferRunnerMovePartialKeepsSource(t *testing.T) {
+	j := startLocalJobOpts(t, localOpts{mode: xferModeReplace, dst: "data", move: true, prepare: func(home string) {
+		os.MkdirAll(filepath.Join(home, "data", `it's "q".txt`, "inner"), 0o700)
+		os.WriteFile(filepath.Join(home, "data", `it's "q".txt`, "inner", "keepme"), []byte("k"), 0o600)
+	}})
+	l := j.waitStatus(t, func(l xferLive) bool { return l.rc != "" })
+	if l.rc != "23" || l.move != "" || l.stage != "" {
+		t.Fatalf("status: %+v", l)
+	}
+	if res := xferResult(xferFinished, l, true); !strings.HasPrefix(res, "partial: some files could not be transferred; ") || !strings.Contains(res, "; the source was left in place — ") {
+		t.Errorf("result %q", res)
+	}
+	for _, p := range []string{`it's "q".txt`, "sub/big", "link"} {
+		if _, err := os.Lstat(filepath.Join(j.src, p)); err != nil {
+			t.Errorf("%s gone from the source: %v", p, err)
+		}
+	}
+}
+
+// The removal step alone, against a prepared tree: files not modified
+// since the copy started go, with the folders that leaves empty; a file
+// changed since, a symlink and the folder holding either stay and are
+// counted; the source folder itself goes only when nothing is left.
+func TestXferRemoveSnippet(t *testing.T) {
+	needTools(t, "find")
+	home := t.TempDir()
+	j := filepath.Join(home, "job")
+	src := filepath.Join(home, "src")
+	os.MkdirAll(j, 0o700)
+	os.MkdirAll(filepath.Join(src, "sub", "deeper"), 0o700)
+	os.MkdirAll(filepath.Join(src, "later"), 0o700)
+	os.MkdirAll(filepath.Join(src, "empty"), 0o700)
+	old := time.Now().Add(-time.Hour)
+	for _, p := range []string{"a.txt", "sub/b", "sub/deeper/c"} {
+		os.WriteFile(filepath.Join(src, p), []byte("x"), 0o600)
+		os.Chtimes(filepath.Join(src, p), old, old)
+	}
+	os.WriteFile(filepath.Join(j, "started_at"), []byte("1\n"), 0o600)
+	os.WriteFile(filepath.Join(src, "later", "n"), []byte("written during the copy"), 0o600)
+	future := time.Now().Add(time.Hour)
+	os.Chtimes(filepath.Join(src, "later", "n"), future, future)
+	os.Symlink("/etc/passwd", filepath.Join(src, "link"))
+	run := func() string {
+		cmd := exec.Command("sh")
+		cmd.Stdin = strings.NewReader(xferVars("SRC", src, "J", j) + "set -u\n" + xferRemoveSnippet)
+		b, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v %s", err, b)
+		}
+		return strings.TrimSpace(readFile(t, filepath.Join(j, "move")))
+	}
+	if got := run(); got != "left 3" {
+		t.Fatalf("move = %q", got)
+	}
+	for _, p := range []string{"a.txt", "sub", "empty"} {
+		if _, err := os.Lstat(filepath.Join(src, p)); !os.IsNotExist(err) {
+			t.Errorf("%s not removed", p)
+		}
+	}
+	if readFile(t, filepath.Join(src, "later", "n")) != "written during the copy" {
+		t.Error("a file modified after the copy started was removed")
+	}
+	if _, err := os.Lstat(filepath.Join(src, "link")); err != nil {
+		t.Error("symlink removed")
+	}
+	if s := readFile(t, filepath.Join(j, "remove_err")); s != "" {
+		t.Errorf("remove_err %q", s)
+	}
+	// Run again once what was left is gone by hand: the folder goes too.
+	os.Remove(filepath.Join(src, "link"))
+	os.RemoveAll(filepath.Join(src, "later"))
+	if got := run(); got != "moved" {
+		t.Errorf("move = %q", got)
+	}
+	if _, err := os.Lstat(src); !os.IsNotExist(err) {
+		t.Error("source folder left")
+	}
+}
+
+func TestXferRsyncOpts(t *testing.T) {
+	for mode, want := range map[string]string{xferModeNew: "--info=progress2", "": "--info=progress2", xferModeKeep: "-O --ignore-existing --info=progress2,skip2", xferModeReplace: "-O --info=progress2"} {
+		if got := xferRsyncOpts(mode); got != want {
+			t.Errorf("%q: %q", mode, got)
+		}
+	}
+	v, err := xferLaunchVars(strings.Repeat("a", 32), "/home/u/src", xferDest{User: "u", Host: "h", Port: 22, HostKey: "ssh-ed25519 AAAAC3"}, xferModeKeep, false)
+	if err != nil || !strings.Contains(v, "ROPTS="+strings.ReplaceAll(shellQuote("-O --ignore-existing --info=progress2,skip2"), "'", `'\''`)) || !strings.Contains(v, "MOVE='\\''0'\\''") {
+		t.Errorf("launch vars: %v %s", err, v)
+	}
+	if v, err = xferLaunchVars(strings.Repeat("a", 32), "/home/u/src", xferDest{User: "u", Host: "h", Port: 22, HostKey: "ssh-ed25519 AAAAC3"}, xferModeNew, true); err != nil || !strings.Contains(v, "MOVE='\\''1'\\''") {
+		t.Errorf("launch vars (move): %v %s", err, v)
+	}
+}

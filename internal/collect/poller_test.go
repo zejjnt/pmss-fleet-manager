@@ -18,12 +18,14 @@ package collect
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,7 +52,7 @@ func fakeWebUI(t *testing.T, connection string) *httptest.Server {
 		w.Write([]byte(`{"dht":false,"pex":false,"lsd":false,"listen_port":51413}`))
 	})
 	mux.HandleFunc("/api/v2/sync/maindata", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"server_state":{"dl_info_speed":0,"up_info_speed":0,"global_ratio":"1.0","connection_status":"` + connection + `"},"torrents":{}}`))
+		w.Write([]byte(`{"server_state":{"dl_info_speed":0,"up_info_speed":0,"global_ratio":"1.0","connection_status":"` + connection + `"},"torrents":{"abababababababababababababababababababab":{"name":"one","state":"stalledUP","size":1,"progress":1}}}`))
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -143,20 +145,35 @@ func TestResolveQbtVersion(t *testing.T) {
 
 func TestFirewalledSince(t *testing.T) {
 	now := time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
-	if got := firewalledSince("", "firewalled", now); got != "2026-10-21T12:00:00Z" {
+	if got := firewalledSince("", "firewalled", 1, now); got != "2026-10-21T12:00:00Z" {
 		t.Fatalf("first sighting: %q", got)
 	}
-	if got := firewalledSince("2026-10-21T11:00:00Z", "firewalled", now); got != "2026-10-21T11:00:00Z" {
+	if got := firewalledSince("2026-10-21T11:00:00Z", "firewalled", 1, now); got != "2026-10-21T11:00:00Z" {
 		t.Fatalf("kept: %q", got)
 	}
-	if got := firewalledSince("2026-10-21T11:00:00Z", "disconnected", now); got != "2026-10-21T11:00:00Z" {
+	if got := firewalledSince("2026-10-21T11:00:00Z", "disconnected", 1, now); got != "2026-10-21T11:00:00Z" {
 		t.Fatalf("disconnected keeps it: %q", got)
 	}
-	if got := firewalledSince("garbage", "firewalled", now); got != "2026-10-21T12:00:00Z" {
+	if got := firewalledSince("garbage", "firewalled", 1, now); got != "2026-10-21T12:00:00Z" {
 		t.Fatalf("unparsable previous value restarts the clock: %q", got)
 	}
+	// No torrents: "firewalled" is not timed (no peer can learn the port),
+	// a clock already running is dropped, and the first torrent starts it
+	// from then; "disconnected" is timed whatever the torrent count.
+	if got := firewalledSince("", "firewalled", 0, now); got != "" {
+		t.Fatalf("idle client timed: %q", got)
+	}
+	if got := firewalledSince("2026-10-21T11:00:00Z", "firewalled", 0, now); got != "" {
+		t.Fatalf("idle client keeps a clock: %q", got)
+	}
+	if got := firewalledSince(firewalledSince("2026-10-21T11:00:00Z", "firewalled", 0, now.Add(-time.Hour)), "firewalled", 1, now); got != "2026-10-21T12:00:00Z" {
+		t.Fatalf("first torrent must start the clock now: %q", got)
+	}
+	if got := firewalledSince("2026-10-21T11:00:00Z", "disconnected", 0, now); got != "2026-10-21T11:00:00Z" {
+		t.Fatalf("disconnected with no torrents must keep the clock: %q", got)
+	}
 	for _, c := range []string{"connected", ""} {
-		if got := firewalledSince("2026-10-21T11:00:00Z", c, now); got != "" {
+		if got := firewalledSince("2026-10-21T11:00:00Z", c, 1, now); got != "" {
 			t.Fatalf("%q must clear: %q", c, got)
 		}
 	}
@@ -173,7 +190,7 @@ func TestFirewalledSinceSurvivesAPIFailure(t *testing.T) {
 	t0 := time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
 	prev := QbtState{}
 	// Poll 1: firewalled.
-	prev.FirewalledSince = firewalledSince(carriedFirewalledSince(prev, true, false), "firewalled", t0)
+	prev.FirewalledSince = firewalledSince(carriedFirewalledSince(prev, true, false), "firewalled", 1, t0)
 	if prev.FirewalledSince != "2026-10-21T12:00:00Z" {
 		t.Fatalf("poll 1: %q", prev.FirewalledSince)
 	}
@@ -184,7 +201,7 @@ func TestFirewalledSinceSurvivesAPIFailure(t *testing.T) {
 		t.Fatalf("API failure cleared it: %q", failed.FirewalledSince)
 	}
 	// Poll 3: API back, still firewalled: the original time stands.
-	got := firewalledSince(carriedFirewalledSince(failed, true, false), "firewalled", t0.Add(20*time.Minute))
+	got := firewalledSince(carriedFirewalledSince(failed, true, false), "firewalled", 1, t0.Add(20*time.Minute))
 	if got != "2026-10-21T12:00:00Z" {
 		t.Fatalf("recovery restarted the clock: %q", got)
 	}
@@ -237,7 +254,7 @@ func TestTrackQbtProcessAndRestartReset(t *testing.T) {
 	t0 := time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
 	prev := QbtState{FirewalledSince: t0.Add(-20 * time.Minute).Format(time.RFC3339)}
 	qs := QbtState{FirewalledSince: carriedFirewalledSince(prev, true, true)}
-	qs.FirewalledSince = firewalledSince(qs.FirewalledSince, "firewalled", t0)
+	qs.FirewalledSince = firewalledSince(qs.FirewalledSince, "firewalled", 1, t0)
 	if qs.FirewalledSince != "2026-10-21T12:00:00Z" {
 		t.Fatalf("restart reset overwritten: %q", qs.FirewalledSince)
 	}
@@ -344,4 +361,54 @@ func TestRefreshRequestsInventory(t *testing.T) {
 	if err := m.Refresh(8); err == nil {
 		t.Fatal("unknown box")
 	}
+}
+
+// The probe's stdout budget holds a probe whose every bounded section is
+// at the script's own cap (two traffic files and two live rings of 256 KiB,
+// 4,096 processes with 400-byte command lines and their stat rows, ten
+// log directories of 40 rows), with room to spare, and that probe parses.
+func TestProbeOutputLimitFitsTheScriptsCaps(t *testing.T) {
+	tag := probe.NewTag()
+	var b strings.Builder
+	sec := func(name string) { b.WriteString("@@" + tag + name + "\n") }
+	sec("uid")
+	b.WriteString("1000\n")
+	for _, s := range []string{"traffic", "traffic_in", "live_node", "live_user"} {
+		sec(s)
+		b.WriteString(strings.Repeat("x", 262145))
+		b.WriteByte('\n')
+	}
+	sec("procs")
+	for i := 1; i <= 4096; i++ {
+		fmt.Fprintf(&b, "%7d %7d %8d %6d %8d %-15s\n", i, 1, 1<<20, 123456, 1234567, "qbittorrent-nox")
+	}
+	sec("proc_args")
+	for i := 1; i <= 4096; i++ {
+		fmt.Fprintf(&b, "%7d %s\n", i, strings.Repeat("a", 392))
+	}
+	b.WriteString("end\n")
+	sec("proc_stat")
+	b.WriteString("100\n")
+	for i := 1; i <= 4096; i++ {
+		fmt.Fprintf(&b, "%d 123456789 123456789 123456789\n", i)
+	}
+	sec("logs")
+	for d := 0; d < 10; d++ {
+		for i := 0; i < 40; i++ {
+			fmt.Fprintf(&b, "1700000000.0000000000\t1234567890\t./%s/%s.log\n", strings.Repeat("d", 100), strings.Repeat("f", 180))
+		}
+	}
+	sec("end")
+	raw := []byte(b.String())
+	if len(raw) >= probeOutputLimit*3/4 {
+		t.Fatalf("a probe at every cap is %d bytes; the budget of %d leaves too little room", len(raw), probeOutputLimit)
+	}
+	snap, err := probe.ParseTagged(raw, tag, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.ProcsKnown || !snap.ArgsKnown || len(snap.Logs) != 200 {
+		t.Fatalf("procs %v args %v logs %d", snap.ProcsKnown, snap.ArgsKnown, len(snap.Logs))
+	}
+	t.Logf("a probe at every cap: %d bytes against a %d-byte budget", len(raw), probeOutputLimit)
 }

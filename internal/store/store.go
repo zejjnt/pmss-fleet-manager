@@ -67,6 +67,12 @@ type Box struct {
 	RtEnabled bool   `json:"rt_enabled"`
 	RtSCGI    string `json:"rt_scgi"`
 
+	// IOWeight and CPUWeight are the plan's I/O and CPU priority weights
+	// (systemd's 1..10000 scale, as Pulsed Media prints them) typed in by
+	// hand; 0 leaves the value to the plan catalogue (collect.TierInfo).
+	IOWeight  int `json:"io_weight"`
+	CPUWeight int `json:"cpu_weight"`
+
 	DockerEnabled bool `json:"docker_enabled"`
 	DuEnabled     bool `json:"du_enabled"`
 	Enabled       bool `json:"enabled"`
@@ -105,14 +111,12 @@ type Settings struct {
 	ClearPMAPIKey bool   `json:"clear_pm_api_key,omitempty"`
 
 	// PMDBEnabled switches on the pmdb.fyi hardware catalogue integration:
-	// the dashboard checks the public catalogue for each box's host and
-	// submits the host's hardware when it is missing. The upload key is
-	// handled like PMAPIKey: never sent to the browser, kept on an empty
-	// PUT, removed by ClearPMDBUploadKey.
-	PMDBEnabled        bool   `json:"pmdb_enabled"`
-	PMDBUploadKey      string `json:"pmdb_upload_key,omitempty"`
-	HasPMDBUploadKey   bool   `json:"has_pmdb_upload_key"`
-	ClearPMDBUploadKey bool   `json:"clear_pmdb_upload_key,omitempty"`
+	// the dashboard submits each box's host to the public catalogue under
+	// PMDBUsername, the contributor identifier the catalogue requires (a
+	// nickname of the user's choosing, not a credential: it is kept in the
+	// clear and shown to the browser) and keeps the row current.
+	PMDBEnabled  bool   `json:"pmdb_enabled"`
+	PMDBUsername string `json:"pmdb_username"`
 }
 
 // Public returns a copy safe to serialise to the browser.
@@ -120,9 +124,6 @@ func (s Settings) Public() Settings {
 	s.HasPMAPIKey = s.PMAPIKey != ""
 	s.PMAPIKey = ""
 	s.ClearPMAPIKey = false
-	s.HasPMDBUploadKey = s.PMDBUploadKey != ""
-	s.PMDBUploadKey = ""
-	s.ClearPMDBUploadKey = false
 	return s
 }
 
@@ -183,10 +184,9 @@ type Store struct {
 // The additional data each secret column is sealed under: a ciphertext
 // copied from one column to another does not open.
 const (
-	labelPassword      = "boxes.password"
-	labelQbtPass       = "boxes.qbt_pass"
-	labelPMAPIKey      = "settings.pm_api_key"
-	labelPMDBUploadKey = "settings.pmdb_upload_key"
+	labelPassword = "boxes.password"
+	labelQbtPass  = "boxes.qbt_pass"
+	labelPMAPIKey = "settings.pm_api_key"
 	// Not passwords, but either may carry a token (a private build's
 	// download link, a start command with a key in it).
 	labelQbtStartCmd    = "boxes.qbt_start_cmd"
@@ -312,6 +312,15 @@ func (s *Store) migrate() error {
 			enabled INTEGER NOT NULL DEFAULT 1,
 			created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+		// The pmdb.fyi catalogue stopped taking an upload key (1.14); the
+		// stored one goes before resealSecrets looks for the secret cells
+		// (it is no longer one of them; the inventory bump scrubs its bytes).
+		`DELETE FROM settings WHERE key='pmdb_upload_key'`,
+		// The receipt of each host's last accepted catalogue submission
+		// (pmdb.go): what was posted, by which identifier, when.
+		`CREATE TABLE IF NOT EXISTS pmdb_submissions (
+			hostname TEXT PRIMARY KEY, username TEXT NOT NULL,
+			row_hash TEXT NOT NULL, submitted_at TEXT NOT NULL)`,
 		// Poll samples were recorded from the first version but nothing ever read them.
 		`DROP TABLE IF EXISTS samples`,
 		`CREATE TABLE IF NOT EXISTS alerts (
@@ -345,7 +354,31 @@ func (s *Store) migrate() error {
 	if err := s.ensureRevisionColumn(); err != nil {
 		return err
 	}
-	return s.ensureRtColumns()
+	if err := s.ensureRtColumns(); err != nil {
+		return err
+	}
+	if err := s.ensureTierColumns(); err != nil {
+		return err
+	}
+	return s.ensureTransferColumns()
+}
+
+// ensureTransferColumns adds transfers.dst_mode, move and move_state to a
+// database from before they existed.
+func (s *Store) ensureTransferColumns() error {
+	for _, c := range []struct{ name, ddl string }{{"dst_mode", addTransferDstModeColSQL}, {"move", addTransferMoveColSQL}, {"move_state", addTransferMoveStateColSQL}} {
+		has, err := s.hasColumn(transfersColumnsSQL, c.name)
+		if err != nil {
+			return err
+		}
+		if has {
+			continue
+		}
+		if _, err := s.db.Exec(c.ddl); err != nil {
+			return fmt.Errorf("migrate: %w", err)
+		}
+	}
+	return nil
 }
 
 // Columns for rTorrent monitoring (1.10.0); constants like the others.
@@ -372,6 +405,30 @@ func (s *Store) ensureRtColumns() error {
 	return nil
 }
 
+// Columns for the typed-in plan priorities (1.16.0).
+const (
+	addIOWeightColSQL  = "ALTER TABLE boxes ADD COLUMN io_weight INTEGER NOT NULL DEFAULT 0"
+	addCPUWeightColSQL = "ALTER TABLE boxes ADD COLUMN cpu_weight INTEGER NOT NULL DEFAULT 0"
+)
+
+// ensureTierColumns adds boxes.io_weight and boxes.cpu_weight to a
+// database from before they existed.
+func (s *Store) ensureTierColumns() error {
+	for _, c := range []struct{ name, ddl string }{{"io_weight", addIOWeightColSQL}, {"cpu_weight", addCPUWeightColSQL}} {
+		has, err := s.hasBoxesColumn(c.name)
+		if err != nil {
+			return err
+		}
+		if has {
+			continue
+		}
+		if _, err := s.db.Exec(c.ddl); err != nil {
+			return fmt.Errorf("migrate: %w", err)
+		}
+	}
+	return nil
+}
+
 const addRevisionColSQL = "ALTER TABLE boxes ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"
 
 // ensureRevisionColumn adds boxes.revision to a database from before it existed.
@@ -389,8 +446,9 @@ func (s *Store) ensureRevisionColumn() error {
 // Columns added after 1.3.1; SQLite has no ADD COLUMN IF NOT EXISTS, so the
 // table is inspected first. Both statements are constants.
 const (
-	boxesColumnsSQL    = "PRAGMA table_info(boxes)"
-	addAppsWatchColSQL = "ALTER TABLE boxes ADD COLUMN apps_watch TEXT NOT NULL DEFAULT ''"
+	boxesColumnsSQL     = "PRAGMA table_info(boxes)"
+	transfersColumnsSQL = "PRAGMA table_info(transfers)"
+	addAppsWatchColSQL  = "ALTER TABLE boxes ADD COLUMN apps_watch TEXT NOT NULL DEFAULT ''"
 )
 
 // ensureAppsWatchColumn adds boxes.apps_watch to a database from before it existed.
@@ -409,8 +467,12 @@ func (s *Store) ensureAppsWatchColumn() error {
 }
 
 // hasBoxesColumn reports whether the boxes table has the named column.
-func (s *Store) hasBoxesColumn(col string) (bool, error) {
-	rows, err := s.db.Query(boxesColumnsSQL)
+func (s *Store) hasBoxesColumn(col string) (bool, error) { return s.hasColumn(boxesColumnsSQL, col) }
+
+// hasColumn reports whether the table pragma (a PRAGMA table_info
+// constant) describes has the named column.
+func (s *Store) hasColumn(pragma, col string) (bool, error) {
+	rows, err := s.db.Query(pragma)
 	if err != nil {
 		return false, fmt.Errorf("migrate: %w", err)
 	}
@@ -452,7 +514,7 @@ func (s *Store) SetAppsWatch(ctx context.Context, id int64, keys []string) error
 }
 
 const boxCols = `id, name, host, port, user, auth_method, key_path, password, host_key, type, plan, datacenter, renewal,
-	qbt_enabled, qbt_port, qbt_user, qbt_pass, qbt_start_cmd, docker_enabled, du_enabled, enabled, created_at, updated_at, apps_watch, revision, rt_enabled, rt_scgi`
+	qbt_enabled, qbt_port, qbt_user, qbt_pass, qbt_start_cmd, docker_enabled, du_enabled, enabled, created_at, updated_at, apps_watch, revision, rt_enabled, rt_scgi, io_weight, cpu_weight`
 
 // The box queries are constants: nothing from a request is ever spliced in.
 const (
@@ -465,7 +527,7 @@ func (s *Store) scanBox(row interface{ Scan(...any) error }) (*Box, error) {
 	var created, updated, watch string
 	err := row.Scan(&b.ID, &b.Name, &b.Host, &b.Port, &b.User, &b.AuthMethod, &b.KeyPath, &b.Password, &b.HostKey,
 		&b.Type, &b.Plan, &b.Datacenter, &b.Renewal, &b.QbtEnabled, &b.QbtPort, &b.QbtUser, &b.QbtPass, &b.QbtStartCmd,
-		&b.DockerEnabled, &b.DuEnabled, &b.Enabled, &created, &updated, &watch, &b.Revision, &b.RtEnabled, &b.RtSCGI)
+		&b.DockerEnabled, &b.DuEnabled, &b.Enabled, &created, &updated, &watch, &b.Revision, &b.RtEnabled, &b.RtSCGI, &b.IOWeight, &b.CPUWeight)
 	if err != nil {
 		return nil, err
 	}
@@ -535,11 +597,11 @@ func (s *Store) CreateBox(ctx context.Context, b *Box) error {
 	// The Box keeps its plaintext: the caller starts the poller from it.
 	pw, qp, sc := s.sealBoxSecrets(b)
 	res, err := s.db.ExecContext(ctx, `INSERT INTO boxes (name, host, port, user, auth_method, key_path, password, host_key, type, plan, datacenter, renewal,
-		qbt_enabled, qbt_port, qbt_user, qbt_pass, qbt_start_cmd, docker_enabled, du_enabled, enabled, created_at, updated_at, rt_enabled, rt_scgi)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		qbt_enabled, qbt_port, qbt_user, qbt_pass, qbt_start_cmd, docker_enabled, du_enabled, enabled, created_at, updated_at, rt_enabled, rt_scgi, io_weight, cpu_weight)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		b.Name, b.Host, b.Port, b.User, b.AuthMethod, b.KeyPath, pw, b.HostKey, b.Type, b.Plan, b.Datacenter, b.Renewal,
 		b.QbtEnabled, b.QbtPort, b.QbtUser, qp, sc, b.DockerEnabled, b.DuEnabled, b.Enabled,
-		now.Format(time.RFC3339), now.Format(time.RFC3339), b.RtEnabled, b.RtSCGI)
+		now.Format(time.RFC3339), now.Format(time.RFC3339), b.RtEnabled, b.RtSCGI, b.IOWeight, b.CPUWeight)
 	if err != nil {
 		return err
 	}
@@ -584,12 +646,12 @@ func (s *Store) UpdateBox(ctx context.Context, b *Box, clears Clears) error {
 		host_key=CASE WHEN ? THEN '' WHEN ? THEN ? WHEN host_key='' THEN ? ELSE host_key END,
 		type=?, plan=?, datacenter=?, renewal=?,
 		qbt_enabled=?, qbt_port=?, qbt_user=?, qbt_pass=CASE WHEN ? THEN '' WHEN ?='' THEN qbt_pass ELSE ? END, qbt_start_cmd=?,
-		docker_enabled=?, du_enabled=?, enabled=?, updated_at=?, rt_enabled=?, rt_scgi=?, revision=revision+1 WHERE id=? AND revision=?`,
+		docker_enabled=?, du_enabled=?, enabled=?, updated_at=?, rt_enabled=?, rt_scgi=?, io_weight=?, cpu_weight=?, revision=revision+1 WHERE id=? AND revision=?`,
 		b.Name, b.Host, b.Port, b.User, b.AuthMethod, b.KeyPath, clears.Password, pw, pw,
 		clears.ForgetHostKey, clears.ReplaceHostKey, b.HostKey, b.HostKey,
 		b.Type, b.Plan, b.Datacenter, b.Renewal,
 		b.QbtEnabled, b.QbtPort, b.QbtUser, clears.QbtPass, qp, qp, sc, b.DockerEnabled, b.DuEnabled, b.Enabled,
-		now.Format(time.RFC3339), b.RtEnabled, b.RtSCGI, b.ID, b.Revision)
+		now.Format(time.RFC3339), b.RtEnabled, b.RtSCGI, b.IOWeight, b.CPUWeight, b.ID, b.Revision)
 	if err != nil {
 		return err
 	}
@@ -689,7 +751,7 @@ func (s *Store) GetSettings(ctx context.Context) (Settings, error) {
 	gets("client_area_url", &out.ClientAreaURL)
 	gets("qbt_download_url", &out.QbtDownloadURL)
 	gets("pm_api_key", &out.PMAPIKey)
-	gets("pmdb_upload_key", &out.PMDBUploadKey)
+	gets("pmdb_username", &out.PMDBUsername)
 	out.PMDBEnabled = kv["pmdb_enabled"] == "1"
 	if err := rows.Err(); err != nil {
 		return out, err
@@ -702,9 +764,6 @@ func (s *Store) GetSettings(ctx context.Context) (Settings, error) {
 	}
 	if out.PMAPIKey, err = s.openSecret(labelPMAPIKey, out.PMAPIKey); err != nil {
 		return out, fmt.Errorf("Pulsed Media API key: %w", err)
-	}
-	if out.PMDBUploadKey, err = s.openSecret(labelPMDBUploadKey, out.PMDBUploadKey); err != nil {
-		return out, fmt.Errorf("pmdb upload key: %w", err)
 	}
 	return out, nil
 }
@@ -723,7 +782,7 @@ func (s *Store) SaveSettings(ctx context.Context, st Settings) error {
 		"qbt_download_url":      s.sealer.Seal(labelQbtDownloadURL, st.QbtDownloadURL),
 		"card_min_px":           strconv.Itoa(st.CardMinPx),
 		"pm_api_key":            s.sealer.Seal(labelPMAPIKey, st.PMAPIKey),
-		"pmdb_upload_key":       s.sealer.Seal(labelPMDBUploadKey, st.PMDBUploadKey),
+		"pmdb_username":         st.PMDBUsername,
 		"pmdb_enabled":          boolKV(st.PMDBEnabled),
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -879,9 +938,21 @@ func (s *Store) AckAll(ctx context.Context) error {
 	return err
 }
 
-// PruneAlerts removes resolved alerts older than keep.
+// maxResolvedPerBox bounds the resolved alerts kept per box, on top of the
+// age rule: alert keys built from box-reported names (containers) can be
+// fresh every poll, and thirty days of that would be a table nothing
+// reads to the end (2026-11 audits). Active alerts are never pruned.
+const maxResolvedPerBox = 500
+
+// PruneAlerts removes resolved alerts older than keep, and the resolved
+// alerts of a box beyond its newest maxResolvedPerBox.
 func (s *Store) PruneAlerts(ctx context.Context, keep time.Duration) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM alerts WHERE active=0 AND updated_at < ?`, time.Now().Add(-keep).UTC().Format(time.RFC3339))
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM alerts WHERE active=0 AND updated_at < ?`, time.Now().Add(-keep).UTC().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM alerts WHERE id IN (
+		SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY box_id ORDER BY updated_at DESC, id DESC) AS rn FROM alerts WHERE active=0)
+		WHERE rn > ?)`, maxResolvedPerBox)
 	return err
 }
 

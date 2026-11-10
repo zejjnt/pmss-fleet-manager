@@ -261,10 +261,50 @@ test('a transfer is over, and succeeded, by its exit code alone', () => {
   assert.equal(V.transferMeter({ phase: 'finished', rc: '23', progress: { pct: 100 } }), 99);
   assert.equal(V.transferState({ phase: 'finished', rc: '24' }).label, 'copied with warnings');
   assert.equal(V.transferState({ phase: 'finished', rc: 'cancelled' }).label, 'cancelled');
+  // A source that stopped answering: that, before anything the last read said.
+  assert.deepEqual(V.transferState({ phase: 'running', source_unreadable: true, move: true, stage: 'remove' }), { label: 'source not answering', kind: 'warn', over: false });
+  assert.equal(V.transferState({ phase: 'unconfirmed', source_unreadable: true }).label, 'source not answering');
+  assert.equal(V.transferState({ phase: 'running', source_unreadable: false, scanning: true }).label, 'scanning');
   assert.equal(V.transferState({ phase: 'interrupted' }).over, true);
   assert.equal(V.transferState({ phase: 'running', scanning: true }).label, 'scanning');
   assert.equal(V.transferState({ phase: 'unconfirmed' }).over, false);
   assert.equal(V.transferMeter({ phase: 'running' }), 0);
+});
+
+test('a move reads by its exit code and then its removal outcome; the removal stage cannot be mistaken for copying', () => {
+  assert.deepEqual(V.transferState({ phase: 'finished', rc: '0', move: true, move_state: 'moved' }), { label: 'moved', kind: 'ok', over: true });
+  assert.deepEqual(V.transferState({ phase: 'finished', rc: '0', move: true, move_state: 'left 2' }), { label: 'moved, source not empty', kind: 'warn', over: true });
+  assert.deepEqual(V.transferState({ phase: 'finished', rc: '0', move: true }), { label: 'copied, not moved', kind: 'warn', over: true }, 'no removal outcome recorded');
+  assert.equal(V.transferState({ phase: 'finished', rc: '23', move: true, move_state: 'moved' }).label, 'failed', 'a failed copy never reads as moved');
+  assert.equal(V.transferState({ phase: 'finished', rc: 'cancelled', move: true }).label, 'cancelled');
+  assert.equal(V.transferState({ phase: 'running', move: true, stage: 'remove', progress: { pct: 100 } }).label, 'removing the source');
+  assert.equal(V.transferState({ phase: 'running', move: true, stage: 'remove' }).over, false);
+  assert.equal(V.transferState({ phase: 'running', move: false, stage: 'remove' }).label, 'copying', 'a stage marker on a plain copy means nothing');
+  assert.equal(V.transferState({ phase: 'finished', rc: '0', move: false, move_state: 'moved' }).label, 'copied');
+  assert.equal(V.transferMeter({ phase: 'finished', rc: '0', move: true, move_state: 'left 1' }), 100);
+  assert.match(V.transferCleanupLabel({ phase: 'finished', rc: '0', move: true }), /^move completed/);
+  assert.deepEqual(V.startToast({ phase: 'running', move: true }), ['move started', 'ok']);
+});
+
+test('a move may not keep the destination\'s files, and the confirmation says what the removal does', () => {
+  assert.match(V.moveError(true, 'keep'), /cannot keep/);
+  assert.equal(V.moveError(true, 'new'), '');
+  assert.equal(V.moveError(true, 'replace'), '');
+  assert.equal(V.moveError(false, 'keep'), '');
+  const src = { id: 2, name: 'pm1' }, dst = { id: 7, name: 'pmstor01' };
+  const sl = { box_rev: 5, path: '/home/u/dl/x', rel: 'dl/x' }, dl = { box_rev: 3, path: '/home/v/in', rel: 'in', dirs: [] };
+  const c = V.transferConfirmation(src, sl, dst, dl, 'x', 'new', true);
+  assert.equal(c.move, true);
+  assert.deepEqual(V.transferRequest(c), { dst_box: 7, dst_rev: 3, src_path: '/home/u/dl/x', dst_path: '/home/v/in/x', dst_mode: 'new', move: true });
+  assert.match(c.lines[2], /^Then the source is removed: once rsync reports every file delivered and checked \(exit code 0\), the files in \/home\/u\/dl\/x on pm1 are deleted/);
+  assert.match(c.lines[2], /Any other outcome, a cancel included, leaves the source as it is/);
+  // Anything but true is a copy, as every confirmation before 1.17.0.
+  for (const move of [undefined, false, 'yes', 1]) {
+    const k = V.transferConfirmation(src, sl, dst, dl, 'x', 'new', move);
+    assert.equal(k.move, false, String(move));
+    assert.equal(V.transferRequest(k).move, false, String(move));
+    assert.match(k.lines[2], /^The source stays untouched/);
+  }
 });
 
 test('only a confirmed launch toasts "copy started" (daybreak review)', () => {
@@ -295,8 +335,29 @@ test('the start-copy body uses the confirmed paths and the revisions they were l
   // names rev 3, so the server refuses with 409 instead of copying to the
   // record's new target.
   dst.box_rev = 4;
-  assert.deepEqual(V.transferRequest(c), { dst_box: 7, dst_rev: 3, src_path: '/home/u/dl/x', dst_path: '/home/v/in/x copy' });
+  assert.deepEqual(V.transferRequest(c), { dst_box: 7, dst_rev: 3, src_path: '/home/u/dl/x', dst_path: '/home/v/in/x copy', dst_mode: 'new', move: false });
   assert.equal(c.srcRev, 5);
+});
+
+test('an existing destination folder is sent as itself, with its mode; the name and the exists flag belong to a new folder only', () => {
+  const src = { id: 2, name: 'pm1' }, dst = { id: 7, name: 'pmstor01' };
+  const sl = { box_rev: 5, path: '/home/u/data', rel: 'data' }, dl = { box_rev: 3, path: '/home/v/data', rel: 'data', dirs: ['x'] };
+  for (const mode of ['keep', 'replace']) {
+    const c = V.transferConfirmation(src, sl, dst, dl, 'x', mode);
+    assert.deepEqual(V.transferRequest(c), { dst_box: 7, dst_rev: 3, src_path: '/home/u/data', dst_path: '/home/v/data', dst_mode: mode, move: false });
+    assert.equal(c.exists, false, mode);
+    assert.match(c.lines[1], /^to pmstor01: \/home\/v\/data\/ \(an existing folder; /);
+  }
+  assert.match(V.transferConfirmation(src, sl, dst, dl, 'x', 'keep').lines[1], /files already there are kept/);
+  assert.match(V.transferConfirmation(src, sl, dst, dl, 'x', 'replace').lines[1], /files that differ in size or time are replaced/);
+  // Anything else, and a copy from before 1.15.0 (no mode), is a new folder.
+  assert.equal(V.transferMode(''), 'new');
+  assert.equal(V.transferMode('merge'), 'new');
+  assert.equal(V.transferRequest(V.transferConfirmation(src, sl, dst, dl, 'x', undefined)).dst_path, '/home/v/data/x');
+  assert.equal(V.transferModeLabel({ dst_mode: '' }), '');
+  assert.equal(V.transferModeLabel({ dst_mode: 'new' }), '');
+  assert.match(V.transferModeLabel({ dst_mode: 'keep' }), /kept/);
+  assert.match(V.transferModeLabel({ dst_mode: 'replace' }), /replaced/);
 });
 
 test('the confirmation names both exact paths and says the source stays untouched', () => {
@@ -337,4 +398,55 @@ test('a start that answers late resets only its own draft (fred on PR 143)', () 
   const b = { box: 1, src: 'typed meanwhile' };
   assert.equal(V.draftAfterStart(b, a, blankA), b, 'another box\'s draft opened while the start ran survives');
   assert.equal(V.draftAfterStart(null, a, blankA), null);
+});
+
+test('a generated password is drawn evenly from the alphabet, edges alphanumeric', () => {
+  // A source that counts 0..255 over and over: bytes above the last whole
+  // multiple of the alphabet are dropped, so no character is favoured.
+  let i = 0;
+  const counting = (n) => Uint8Array.from({ length: n }, () => i++ % 256);
+  const pw = V.genPassword(counting, 2000);
+  assert.equal(pw.length, 2000);
+  assert.match(pw, /^[A-HJ-NP-Za-km-z2-9][A-HJ-NP-Za-km-z2-9_-]*[A-HJ-NP-Za-km-z2-9]$/);
+  assert.equal(V.passwordProblem(V.genPassword(counting)), '');
+  assert.equal(V.genPassword(counting).length, 20);
+  const seen = new Set(pw);
+  assert.equal(seen.size, 59, 'every character of the alphabet turns up');
+  assert.match(V.genPassword(() => Uint8Array.from([255, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), 4), /^ABCD$/, 'bytes past the last whole multiple are skipped');
+});
+
+test('the password form refuses what the server would, in its words', () => {
+  assert.match(V.passwordProblem('short'), /at least 8/);
+  assert.match(V.passwordProblem('x'.repeat(73)), /at most 72/);
+  assert.match(V.passwordProblem('pässwörd-lang'), /printable ASCII/);
+  assert.match(V.passwordProblem(' leading-space'), /start or end/);
+  assert.equal(V.passwordProblem('fine pass-word 1'), '');
+  const d = { cur: '', neu: 'N3w-pass word!', saved: false, t: { account: true, web: true, qbt: false } };
+  assert.match(V.passwordFormError(d), /current password/);
+  assert.equal(V.passwordFormError({ ...d, saved: true }), '', 'a saved SSH password stands in for a typed one');
+  assert.equal(V.passwordFormError({ ...d, t: { account: false, web: true, qbt: true } }), '', 'the hashes need no current password');
+  assert.match(V.passwordFormError({ ...d, cur: d.neu }), /is the current one/);
+  assert.match(V.passwordFormError({ ...d, t: {} }), /at least one/);
+  assert.deepEqual(V.passwordRequest({ ...d, cur: 'old' }), { current: 'old', new: 'N3w-pass word!', targets: ['account', 'web'] });
+  assert.deepEqual(V.passwordRequest({ ...d, cur: 'old', t: { web: true } }), { current: '', new: 'N3w-pass word!', targets: ['web'] }, 'the current password is not sent where it is not used');
+});
+
+test('a password result is spelled out per fixture, and the form keeps only what is left to retry', () => {
+  const r = { steps: [{ target: 'account', status: 'changed' }, { target: 'web', status: 'changed' }, { target: 'qbt', status: 'failed', detail: 'qBittorrent did not exit within 60 s' }], saved: ['ssh'] };
+  const lines = V.passwordResultLines(r);
+  assert.deepEqual(lines.map((l) => l.cls), ['ok', 'ok', 'bad', 'ok']);
+  assert.equal(lines[2].text, 'qBittorrent WebUI: not changed (qBittorrent did not exit within 60 s)');
+  assert.equal(lines[3].text, "the dashboard's saved SSH password now holds the new one");
+  assert.equal(V.passwordResultLines({ steps: [{ target: 'account', status: 'unknown', detail: 'x' }], warning: 'not saved' }).at(-1).cls, 'bad');
+  const d = { cur: 'old', neu: 'N3w-pass word!', show: true, t: { account: true, web: true, qbt: true } };
+  const next = V.draftAfterPassword(d, r);
+  assert.deepEqual(next.t, { account: false, web: false, qbt: true }, 'what changed is unticked');
+  assert.equal(next.cur, '', 'the old password is no longer the current one');
+  assert.equal(next.neu, 'N3w-pass word!', 'kept for the retry of what is left');
+  const done = V.draftAfterPassword(d, { steps: r.steps.map((s) => ({ ...s, status: 'changed' })) });
+  assert.equal(done.cur + done.neu, '', 'nothing left to retry: the passwords leave the page');
+  assert.equal(done.show, false);
+  const refused = V.draftAfterPassword(d, { steps: [{ target: 'account', status: 'failed' }, { target: 'web', status: 'skipped' }, { target: 'qbt', status: 'skipped' }] });
+  assert.equal(refused.cur, 'old');
+  assert.deepEqual(refused.t, d.t);
 });

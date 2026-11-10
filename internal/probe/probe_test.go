@@ -20,10 +20,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -345,11 +348,11 @@ func TestParseProcsHostileAndMissing(t *testing.T) {
 	if procs[2].Args != "cmd with args" || procs[2].CPUSec != 1 || procs[2].StartTick != 0 {
 		t.Fatalf("args / stat fallback: %+v", procs[2])
 	}
-	if st := parseProcStat("100\n3 100 50 7\n4 -1 0 7\n5 1 1\nx"); len(st) != 1 || st[3].cpuSec != 1.5 || st[3].start != 7 {
+	if st := parseProcStat("100\n3 100 50 7\n4 -1 0 7\n5 1 1\nx", nil); len(st) != 1 || st[3].cpuSec != 1.5 || st[3].start != 7 {
 		t.Fatalf("proc stat: %+v", st)
 	}
 	for _, hz := range []string{"0.5", "1e-300", "NaN", "0", "-1", "1e9"} {
-		if st := parseProcStat(hz + "\n3 100 50 7"); len(st) != 0 {
+		if st := parseProcStat(hz+"\n3 100 50 7", nil); len(st) != 0 {
 			t.Errorf("CLK_TCK %s must be rejected: %+v", hz, st)
 		}
 	}
@@ -439,7 +442,7 @@ func TestQbtVersionSkippedWhileUnchanged(t *testing.T) {
 	if strings.Count(string(calls), "run") != 4 {
 		t.Fatalf("calls: %q", calls)
 	}
-	if s := ScriptWith("abc", "12 34'; rm -rf /", true); !strings.HasPrefix(s, "PMSS_TAG='abc'\nPMSS_QBT_SEEN='12 34   '\nPMSS_INVENTORY=1\n") {
+	if s := ScriptWith("abc", "12 34'; rm -rf /", true, true); !strings.HasPrefix(s, "PMSS_TAG='abc'\nPMSS_QBT_SEEN='12 34   '\nPMSS_INVENTORY=1\nPMSS_PMDB=1\n") {
 		t.Fatalf("seen must be digits and spaces only: %q", s[:60])
 	}
 }
@@ -469,9 +472,9 @@ func TestParseGPU(t *testing.T) {
 }
 
 func TestParseDu(t *testing.T) {
-	rows := ParseDu([]byte("1024\tdata\n4096\twatch dir\n20\t.config\nbad\tx\n"))
-	if len(rows) != 3 || rows[0].Name != "watch dir" || rows[2].Name != ".config" {
-		t.Fatalf("%+v", rows)
+	rows, rest := ParseDu([]byte("1024\tdata\n4096\twatch dir\n20\t.config\nbad\tx\n"))
+	if len(rows) != 3 || rest != 0 || rows[0].Name != "watch dir" || rows[2].Name != ".config" {
+		t.Fatalf("%+v %d", rows, rest)
 	}
 }
 
@@ -508,7 +511,7 @@ func TestScriptWithTag(t *testing.T) {
 		t.Fatalf("bad tag %q", tag)
 	}
 	src := ScriptWithTag(tag)
-	if !strings.HasPrefix(src, "PMSS_TAG='"+tag+"'\nPMSS_QBT_SEEN=''\nPMSS_INVENTORY=1\n#!/bin/sh") {
+	if !strings.HasPrefix(src, "PMSS_TAG='"+tag+"'\nPMSS_QBT_SEEN=''\nPMSS_INVENTORY=1\nPMSS_PMDB=0\n#!/bin/sh") {
 		t.Fatalf("tag line missing: %q", src[:60])
 	}
 	if _, err := exec.LookPath("sh"); err != nil {
@@ -694,6 +697,35 @@ func TestListenersAddressAware(t *testing.T) {
 	snap2, _ := Parse([]byte(raw2), time.Now())
 	if ok, reason := snap2.PortOwner(8080); ok || !strings.Contains(reason, "more than one") {
 		t.Fatalf("v6-any co-tenant socket is reachable and must contest: %v %q", ok, reason)
+	}
+}
+
+// TestListenersMappedWildcard: a socket bound to the v4 any address on a
+// v6 socket ([::ffff:0.0.0.0]) accepts a 127.0.0.1 dial exactly like
+// 0.0.0.0, so a co-tenant there contests the port, in the hex table and
+// in the ss fallback (the 2026-11 audits found it dropped as unreachable,
+// which left such a co-tenant invisible to the gate).
+func TestListenersMappedWildcard(t *testing.T) {
+	raw := "@@uid\n1001\n@@listen\nh 1F90 1001 0100007F\nh 1F90 1002 0000000000000000FFFF000000000000\nh 1F91 1002 0000000000000000ffff000000000000\n@@end\n"
+	snap, _ := Parse([]byte(raw), time.Now())
+	if ok, reason := snap.PortOwner(8080); ok || !strings.Contains(reason, "more than one") {
+		t.Fatalf("a co-tenant on the mapped wildcard is reachable and must contest: %v %q", ok, reason)
+	}
+	if ok, reason := snap.PortOwner(8081); ok || !strings.Contains(reason, "not by this account") {
+		t.Fatalf("a foreign mapped-wildcard listener alone must be refused: %v %q", ok, reason)
+	}
+	raw2 := "@@uid\n1001\n@@listen\nvia ss\nd 8080 1001 [::]\nd 8080 x [::ffff:0.0.0.0]\nd 8081 1001 ::ffff:0.0.0.0\n@@end\n"
+	snap2, _ := Parse([]byte(raw2), time.Now())
+	if ok, reason := snap2.PortOwner(8080); ok || !strings.Contains(reason, "more than one") {
+		t.Fatalf("ss form: an unattributed mapped-wildcard listener beside ours is contested: %v %q", ok, reason)
+	}
+	if ok, reason := snap2.PortOwner(8081); !ok {
+		t.Fatalf("our own mapped-wildcard listener is ours: %q", reason)
+	}
+	for _, a := range []string{"[::ffff:0.0.0.0]", "::ffff:0.0.0.0", "0000000000000000FFFF000000000000"} {
+		if !loopbackReachable(a) {
+			t.Errorf("%s must be reachable", a)
+		}
 	}
 }
 
@@ -909,7 +941,7 @@ func TestInventoryGated(t *testing.T) {
 	}
 	run := func(inventory bool) *Snapshot {
 		cmd := exec.Command("sh")
-		cmd.Stdin = strings.NewReader(ScriptWith("t1", "", inventory))
+		cmd.Stdin = strings.NewReader(ScriptWith("t1", "", inventory, false))
 		out, err := cmd.Output()
 		if err != nil {
 			t.Fatal(err)
@@ -921,8 +953,8 @@ func TestInventoryGated(t *testing.T) {
 		return snap
 	}
 	full := run(true)
-	if !full.Inventory || full.Host.Kernel == "" || full.Host.NCPU == 0 || !full.LogsKnown {
-		t.Fatalf("full probe: inventory=%v kernel=%q ncpu=%d logs=%v", full.Inventory, full.Host.Kernel, full.Host.NCPU, full.LogsKnown)
+	if !full.Inventory || full.Host.Kernel == "" || full.Host.NCPU == 0 || !full.LogsKnown || full.Host.Arch == "" || !full.Host.UsersKnown {
+		t.Fatalf("full probe: inventory=%v kernel=%q ncpu=%d logs=%v arch=%q users=%v", full.Inventory, full.Host.Kernel, full.Host.NCPU, full.LogsKnown, full.Host.Arch, full.Host.UsersKnown)
 	}
 	// The PMSS-managed marker is a safety check for install/autostart: it
 	// is read every poll, inventory or not.
@@ -949,7 +981,8 @@ func TestInventoryGated(t *testing.T) {
 		t.Fatalf("InventoryOnly: %+v", kept.Host)
 	}
 	fast.CarryInventory(kept)
-	if fast.Inventory || fast.Host.Kernel != full.Host.Kernel || fast.Host.NCPU != full.Host.NCPU || fast.LogsKnown != full.LogsKnown || len(fast.Logs) != len(full.Logs) {
+	if fast.Inventory || fast.Host.Kernel != full.Host.Kernel || fast.Host.NCPU != full.Host.NCPU || fast.LogsKnown != full.LogsKnown || len(fast.Logs) != len(full.Logs) ||
+		fast.Host.Arch != full.Host.Arch || fast.Host.Distro != full.Host.Distro || fast.Host.Virt != full.Host.Virt || fast.Host.UsersKnown != full.Host.UsersKnown || fast.Host.Users != full.Host.Users {
 		t.Fatalf("carry: kernel=%q ncpu=%d logs=%v", fast.Host.Kernel, fast.Host.NCPU, fast.LogsKnown)
 	}
 	// A probe that ran the sections itself is never overwritten by a carry.
@@ -1330,6 +1363,100 @@ func TestParseHostClock(t *testing.T) {
 	}
 }
 
+// The catalogue facts: virtualisation, distribution, architecture and the
+// account count, each unknown when the box did not say.
+func TestParseHostFacts(t *testing.T) {
+	h := parseHost(Sections([]byte("@@virt\nKVM\n@@os_release\nPRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\n@@arch\nx86_64\n@@users\n17\n@@end\n")))
+	if h.Virt != "kvm" || h.Distro != "Debian GNU/Linux 12 (bookworm)" || h.Arch != "x86_64" || h.Users != 17 || !h.UsersKnown {
+		t.Fatalf("%+v", h)
+	}
+	h = parseHost(Sections([]byte("@@virt\nnone\nextra line\n@@os_release\nPRETTY_NAME='Ubuntu 24.04'\n@@arch\n\n@@users\n0\n@@end\n")))
+	if h.Virt != "none" || h.Distro != "Ubuntu 24.04" || h.Arch != "" || h.Users != 0 || !h.UsersKnown {
+		t.Fatalf("%+v", h)
+	}
+	h = parseHost(Sections([]byte("@@os_release\nNAME=Debian\n@@users\nlots\n@@end\n")))
+	if h.Virt != "" || h.Distro != "" || h.UsersKnown || h.Users != 0 {
+		t.Fatalf("unknown facts must stay unknown: %+v", h)
+	}
+	if _, known := parseUsers("-1"); known {
+		t.Fatal("a negative count is not a count")
+	}
+	// The catalogue's figures as YABS prints them: the clock as a decimal
+	// number of MHz, the storage in 1024-byte units, df's total when the
+	// mount walk yielded nothing; absent or absurd is 0.
+	h = parseHost(Sections([]byte("@@pmdb_facts\n1\n@@cpu_mhz_yabs\n1996.249\n@@disk_yabs\n46689634936\n@@disk_yabs_df\n99\n@@end\n")))
+	if h.CPUMHzYABS != 1996.249 || h.DiskYABS != 46689634936*1024 {
+		t.Fatalf("yabs facts: %+v", h)
+	}
+	h = parseHost(Sections([]byte("@@cpu_mhz_yabs\n\n@@disk_yabs\n\n@@disk_yabs_df\n99\n@@end\n")))
+	if h.CPUMHzYABS != 0 || h.DiskYABS != 99*1024 {
+		t.Fatalf("df fallback: %+v", h)
+	}
+	for _, raw := range []string{"junk", "-5", "0", "1e9", "123456"} {
+		if parseYABSMHz(raw) != 0 || parseYABSKB(raw) != 0 && raw != "123456" {
+			t.Errorf("%q parsed as a figure", raw)
+		}
+	}
+}
+
+// With PMSS_PMDB=1 the probe measures the catalogue's two figures YABS's
+// way and says so; without, it does not, and a snapshot without them
+// carries the last ones (an on-demand probe never asks for them).
+func TestCatalogueFactsGated(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	run := func(catalogue bool) *Snapshot {
+		cmd := exec.Command("sh")
+		cmd.Stdin = strings.NewReader(ScriptWith("t1", "", true, catalogue))
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := ParseTagged(out, "t1", time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snap
+	}
+	with := run(true)
+	if !with.PMDBFacts || with.Host.DiskYABS <= 0 {
+		t.Fatalf("catalogue facts: ran=%v disk=%d mhz=%v", with.PMDBFacts, with.Host.DiskYABS, with.Host.CPUMHzYABS)
+	}
+	without := run(false)
+	if without.PMDBFacts || without.Host.DiskYABS != 0 || without.Host.CPUMHzYABS != 0 {
+		t.Fatalf("facts measured while off: %+v", without.Host)
+	}
+	without.CarryInventory(with.InventoryOnly())
+	if !without.PMDBFacts || without.Host.DiskYABS != with.Host.DiskYABS || without.Host.CPUMHzYABS != with.Host.CPUMHzYABS {
+		t.Fatalf("carry: %+v", without.Host)
+	}
+	// A snapshot that measured them keeps its own.
+	prev := &Snapshot{Inventory: true, PMDBFacts: true, Host: HostInfo{DiskYABS: 1}}
+	with.CarryInventory(prev)
+	if with.Host.DiskYABS == 1 {
+		t.Fatal("carry overwrote fresh catalogue facts")
+	}
+	fast := run(false)
+	fast.Inventory = false
+	fast.CarryInventory(prev)
+	if !fast.PMDBFacts || fast.Host.DiskYABS != 1 {
+		t.Fatalf("carry over a fast poll: %+v", fast.Host)
+	}
+	// A full inventory that did not ask (the integration off at the time)
+	// keeps the last facts too, and what it caches for later polls has
+	// them: switching the integration off and on across an inventory does
+	// not lose them.
+	off := run(false)
+	off.CarryInventory(prev)
+	if !off.PMDBFacts || off.Host.DiskYABS != 1 || !off.Inventory {
+		t.Fatalf("carry over an inventory without the facts: %+v", off.Host)
+	}
+	if kept := off.InventoryOnly(); !kept.PMDBFacts || kept.Host.DiskYABS != 1 {
+		t.Fatalf("cached inventory lost the facts: %+v", kept.Host)
+	}
+}
+
 func TestNominalMHz(t *testing.T) {
 	for _, c := range []struct {
 		base, model string
@@ -1589,3 +1716,174 @@ func Sections(raw []byte) map[string]string { return SectionsTagged(raw, "") }
 // Parse turns untagged probe output into a Snapshot; production runs use
 // ParseTagged.
 func Parse(raw []byte, now time.Time) (*Snapshot, error) { return ParseTagged(raw, "", now) }
+
+// The storage total is printed as a float: the mawk of Debian 11 and 12
+// (before its 20200731 release) keeps printf "%d" within 32 bits, which
+// wraps any total above 2 TiB, as yabs.sh's own "%d" does there. Every awk
+// on this machine must print a 5 TiB total exactly.
+func TestYABSDiskTotalAboveTwoTiB(t *testing.T) {
+	start := strings.Index(Script, "awk 'NF == 3")
+	if start < 0 {
+		t.Fatal("yabs disk awk program not found in the script")
+	}
+	prog := Script[start+len("awk '"):]
+	prog = prog[:strings.Index(prog, "'")]
+	// A 4 TiB device listed twice, a 1 TiB device, and a mount stat could
+	// not describe.
+	in := "/dev/sda1 1073741824 4096\n/dev/sda1 1073741824 4096\n/dev/sdb1 2097152 524288\ntmpfs\n"
+	ran := 0
+	for _, awk := range []string{"awk", "mawk", "gawk", "busybox"} {
+		path, err := exec.LookPath(awk)
+		if err != nil {
+			continue
+		}
+		args := []string{prog}
+		if awk == "busybox" {
+			args = []string{"awk", prog}
+		}
+		cmd := exec.Command(path, args...)
+		cmd.Stdin = strings.NewReader(in)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%s: %v", awk, err)
+		}
+		got := strings.TrimSpace(string(out))
+		if got != "5368709120" || parseYABSKB(got) != 5368709120*1024 {
+			t.Errorf("%s printed %q for a 5 TiB total", awk, got)
+		}
+		ran++
+	}
+	if ran == 0 {
+		t.Skip("no awk")
+	}
+}
+
+// A section the box fills to the transport budget is parsed within a
+// small multiple of its size: the parsers bound their rows while reading
+// instead of materialising everything and trimming (2026-11 audits: a
+// 16 MiB process section cost 66x its size in allocation and 26x in live
+// heap for the 2,000 rows kept). The multiple here is generous; the
+// point is that it is a constant, not the row count's doing.
+func TestParseTaggedBoundedAllocation(t *testing.T) {
+	const size = 5 << 20
+	build := func(section, row string) []byte {
+		var b bytes.Buffer
+		b.WriteString("@@tuid\n1000\n@@t" + section + "\n")
+		for b.Len() < size {
+			b.WriteString(row)
+		}
+		b.WriteString("@@tend\n")
+		return b.Bytes()
+	}
+	for _, c := range []struct {
+		section, row string
+		check        func(*Snapshot) string
+	}{
+		{"procs", "7 1 0 0 0 c\n", func(s *Snapshot) string {
+			if len(s.Procs) != maxProcs || !s.ProcsTruncated || !s.ProcsKnown {
+				return fmt.Sprintf("procs %d truncated %v known %v", len(s.Procs), s.ProcsTruncated, s.ProcsKnown)
+			}
+			return ""
+		}},
+		{"proc_args", "7 some command line here\n", func(s *Snapshot) string { // no "end": discarded whole, cheaply
+			if s.ArgsKnown {
+				return "args from a cut listing were used"
+			}
+			return ""
+		}},
+		{"proc_stat", "100\n7 1 1 1\n", func(*Snapshot) string { return "" }},
+		{"logs", "1700000000\t10\t./a/b.log\n", func(s *Snapshot) string {
+			if len(s.Logs) != maxLogFiles {
+				return fmt.Sprintf("logs %d", len(s.Logs))
+			}
+			return ""
+		}},
+	} {
+		raw := build(c.section, c.row)
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		snap, err := ParseTagged(raw, "t", time.Now())
+		runtime.ReadMemStats(&after)
+		if err != nil {
+			t.Fatalf("%s: %v", c.section, err)
+		}
+		if msg := c.check(snap); msg != "" {
+			t.Errorf("%s: %s", c.section, msg)
+		}
+		alloc := after.TotalAlloc - before.TotalAlloc
+		if alloc > 16*uint64(len(raw)) {
+			t.Errorf("%s: a %d-byte section allocated %d bytes (%.1fx)", c.section, len(raw), alloc, float64(alloc)/float64(len(raw)))
+		}
+		t.Logf("%s: %d bytes, %.1fx allocated", c.section, len(raw), float64(alloc)/float64(len(raw)))
+	}
+	// The process rows past the bound, and the args and stat rows of pids
+	// not listed, are not read into values; the listed pids keep theirs.
+	var procs, args, stat strings.Builder
+	stat.WriteString("100\n")
+	for i := 1; i <= maxProcRows+500; i++ {
+		fmt.Fprintf(&procs, "%d 1 10 1 1 p%d\n", i, i)
+		fmt.Fprintf(&args, "%d /usr/bin/p%d --flag\n", i, i)
+		fmt.Fprintf(&stat, "%d 200 100 %d\n", i, i)
+	}
+	args.WriteString("end\n")
+	rows, known, argsKnown, truncated := parseProcs(procs.String(), args.String(), stat.String(), 0)
+	if !known || !argsKnown || !truncated || len(rows) != maxProcs {
+		t.Fatalf("known %v args %v truncated %v kept %d", known, argsKnown, truncated, len(rows))
+	}
+	if rows[0].Args != "/usr/bin/p1 --flag" || rows[0].CPUSec != 3 || rows[0].StartTick != 1 {
+		t.Fatalf("first row lost its args or stat: %+v", rows[0])
+	}
+	if st := parseProcStat(stat.String(), map[int]bool{5: true}); len(st) != 1 || st[5].start != 5 {
+		t.Fatalf("stat filtered to the listed pids: %v", st)
+	}
+}
+
+// parseLogs's bounded working set keeps exactly the files a sort of the
+// whole listing keeps, ties (equal mtimes) in the box's order included.
+func TestParseLogsBoundedMatchesFullSort(t *testing.T) {
+	var sb strings.Builder
+	var all []LogFile
+	for i := 0; i < 7*maxLogFiles; i++ {
+		mt := int64(1700000000 + (i*7919)%97) // a small set of mtimes: many ties
+		p := fmt.Sprintf("d%d/f%d.log", i%5, i)
+		fmt.Fprintf(&sb, "%d\t%d\t./%s\n", mt, i, p)
+		all = append(all, LogFile{Path: p, Size: int64(i), MTime: time.Unix(mt, 0)})
+	}
+	sort.SliceStable(all, func(i, j int) bool { return all[i].MTime.After(all[j].MTime) })
+	want := all[:maxLogFiles]
+	got := parseLogs(sb.String())
+	if len(got) != len(want) {
+		t.Fatalf("kept %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("row %d: %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// ParseDu keeps the largest maxDuRows rows and sums the rest, so the
+// whole listing's total survives a box that prints far more lines than a
+// home has entries.
+func TestParseDuBounded(t *testing.T) {
+	var sb strings.Builder
+	for i := 1; i <= 5000; i++ {
+		fmt.Fprintf(&sb, "%d\t./d%d\n", i, i)
+	}
+	rows, rest := ParseDu([]byte(sb.String()))
+	if len(rows) != maxDuRows || rows[0].Bytes != 5000 || rows[maxDuRows-1].Bytes != 5000-maxDuRows+1 {
+		t.Fatalf("kept %d rows, first %d last %d", len(rows), rows[0].Bytes, rows[len(rows)-1].Bytes)
+	}
+	if want := int64(3000) * 3001 / 2; rest != want {
+		t.Fatalf("rest %d, want %d", rest, want)
+	}
+	// Forged sizes saturate the remainder rather than wrap.
+	sb.Reset()
+	for i := 0; i < maxDuRows+20; i++ {
+		fmt.Fprintf(&sb, "%d\t./x%d\n", int64(1)<<60, i)
+	}
+	if _, rest := ParseDu([]byte(sb.String())); rest != math.MaxInt64 {
+		t.Fatalf("rest %d, want saturation", rest)
+	}
+}

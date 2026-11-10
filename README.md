@@ -18,7 +18,9 @@ beyond the dashboard itself.
 
 **Fleet view.** Every box as a card or table row with status, disk against
 quota, upload for the rolling 30-day window PMSS enforces, live up/down rates,
-torrent count and share ratio, CPU/RAM of your systemd slice, host CPU model
+torrent count and share ratio, CPU/RAM of your systemd slice, the host's
+iowait now and averaged over the last 15 / 30 / 60 minutes of polls (on the
+card's title line and in its own table column), host CPU model
 (and hardware encoder, e.g. Intel QSV on N100 hosts), qBittorrent version with
 an update flag, and plan tags. Headline tiles for total storage, upload,
 aggregate bandwidth, torrents, containers, next renewal and monthly cost.
@@ -51,9 +53,16 @@ default order); the choice is remembered per table in the browser.
   start all; and start / stop / restart of the client.
 - Containers: rootless Docker containers with CPU and memory, start / stop /
   restart.
-- Transfers: copy a directory to a new directory on another of your boxes,
-  straight from box to box with rsync over SSH (see *Copying between boxes*),
-  with bytes, rate, rsync's estimate of progress, and the result.
+- Transfers: copy or move a directory to another of your boxes, into a new
+  directory or an existing one (keeping the files already there, or
+  replacing those that differ), straight from box to box with rsync over
+  SSH (see *Copying between boxes*), with bytes, rate, rsync's estimate of
+  progress, and the result; a move removes the source only after rsync
+  reports every file delivered and checked.
+- Password: set a new password for the account, in the places Pulsed
+  Media's setup put the first one (the Linux login, the web panel's password
+  file, qBittorrent's WebUI), so that it is no longer the one their client
+  panel can show (see *Changing an account's password*).
 - Services: every process the account runs on the shared host (PMSS hides
   the other tenants'), grouped into the applications the PMSS stack ships or
   that customers commonly install: qBittorrent, rTorrent, Deluge, Radarr /
@@ -103,8 +112,11 @@ panel's watchdog.
 **Alerts.** Unreachable box, suspended account, disk at threshold or over
 quota, traffic at threshold, throttled, qBittorrent or Docker down,
 qBittorrent without incoming connectivity (firewalled or disconnected) for
-more than ten minutes, container
-exited non-zero, a watched application not running, process memory near the
+more than ten minutes (a client with no torrents is not timed: nothing can
+reach its port), container
+exited non-zero (one alert per container up to twenty per box, then one
+alert counting the rest: the names are the box's to invent), a watched
+application not running, process memory near the
 slice limit, a kernel OOM kill in
 the slice, renewal within N days or overdue (counted in calendar days of the
 dashboard host's time zone; keep it the same as yours). Alerts
@@ -125,26 +137,61 @@ services count towards costs and renewal alerts; any other status (Cancelled,
 Terminated, Pending, Fraud, Completed) stays listed but counts towards
 neither.
 
+**Plan I/O and CPU priority.** Every Pulsed Media plan has an I/O priority
+and a CPU priority, weights on systemd's scale (Archive below 100, Standard
+from 100, Performance from 500, High from 1000) that decide the box's share of
+the disk or the processor when the host is busy. The customer API does not
+report them, but the public plan page
+(`https://pulsedmedia.com/eternal-vainamoinen.php`) prints them for every plan
+on sale, so the dashboard reads that page and matches its listings to each
+box's plan name (the plan typed on the box, else the product the API matched;
+the API dresses the names up, "Eternal Väinämöinen - Seedbox 1TB R5 10G" or
+"Dragon-R Trophy 100 Years GiveAway", so a listing matches when its words
+open the name and the longest one wins).
+The result is a card tag (`IO 100 · CPU 500`) and two rows on the box's
+overview, each marked with where it came from. The page is read when you press
+the button (settings, or the box's overview when a value is missing) and on
+its own only while an API key is set, when a box's product is missing from
+the last read (once per product, and automatic reads at least an hour apart);
+the request carries nothing about your account. Plans no longer sold are not on the page, and one name sold twice
+with different priorities is left blank: type the weights into the box's edit
+form in either case, which also overrides the page's values.
+
 **pmdb.fyi hardware catalogue (opt-in).** [pmdb.fyi](https://pmdb.fyi) is a
 community-run public table of Pulsed Media host hardware
 ([source](https://github.com/schmintendo/pmdb)). Tick the box in settings and
-enter the catalogue's shared upload key, and the dashboard looks up the host
-each of your boxes runs on in the public list and submits the ones that are
-missing, from the facts the probe already reads: hostname, CPU model, core
-count, nominal clock, RAM, swap, home filesystem size and whether an Intel GPU
-is present. Nothing about your account, username, usage or torrents leaves
-the dashboard (as with any web request, the service sees your IP address and
-the client name), an existing row is never replaced, and the check runs after a
-box's quarter-hourly inventory (asking the catalogue only while a host still
-needs deciding), every six hours, and on demand. The settings
-page lists each host's standing (listed, submitted, pending, or the error).
-Off by default; untick the box or remove the key to stop it. What is
-submitted is what each box reports about itself: turning this on trusts
-your boxes' probe output with the shared key, so a compromised account on
-one box could get a made-up host row submitted in your name (at most 50
-per run and never over an existing row, but not a lifetime limit: a box
-that keeps reporting new hostnames gets each one tried at a later run).
-Leave it off if that matters to you.
+choose a submission identifier (a nickname the catalogue uses to link your
+submissions; not a login, and left out of its current public API and pages;
+use the one you upload YABS results under, if you do), and the dashboard
+submits the host each of your boxes runs on, from facts the probe already
+reads: hostname, CPU model, core count, clock, RAM, swap, storage, whether
+the host is a KVM guest, its distribution, kernel and architecture, the
+plan name of your box on it (when it matches a plan the catalogue knows)
+and the number of user accounts on the host. The clock and the storage are
+measured the way [yabs.sh](https://github.com/masonr/yet-another-bench-script)
+measures them (the live clock from `/proc/cpuinfo`; every local filesystem,
+counted once), so the figures agree with YABS uploads of the same host,
+and are read only while the integration is on. Nothing
+about your usage, torrents, client or SSH setup leaves the dashboard (as
+with any web request, the service sees your IP address and the client
+name). The catalogue keeps one row per host that every contributor's
+submission replaces, so the dashboard sends the fullest row it can and,
+where it lacks a value, reads the catalogue's current row first and repeats
+that value, or skips the host when it cannot, so a known value is not
+erased (best effort: another contributor can post between its read and its
+write). A host is submitted once, then again when these facts change, after
+30 days, or when you change the identifier, at most 25 submissions every
+ten minutes; the receipts are kept in the database, so a restart posts
+nothing. The check runs after a box's quarter-hourly inventory (asking the
+catalogue only while a host is due), every six hours, and on demand. The
+settings page lists each host's standing (submitted and when, due, skipped,
+or the error) with a link to its catalogue page. Off by default; untick
+the box to stop it. What is submitted is what each box reports about
+itself: turning this on trusts your boxes' probe output under your
+identifier, so a compromised account on one box could get a made-up host
+row submitted in your name (a box that keeps reporting new hostnames gets
+each one tried, within the rate budget). Leave it off if that matters to
+you.
 
 ## Run
 
@@ -187,7 +234,7 @@ Flags, or the matching environment variables `PMSS_LISTEN`, `PMSS_DATA`,
 | `-auth` | none | HTTP basic auth as `user:password`; set it if you bind to a non-loopback address |
 | `-auth-file` | none | file holding that login as `user:password` (a container secret, say); one trailing line ending is ignored and nothing else, so a password may end in a space. A configured file that is missing, empty or not `user:password` stops the start. Set this or `-auth` / `PMSS_AUTH`, not both |
 | `-ssh-key` | none | private key file tried for every box without a key path of its own, before `~/.ssh/id_*`; a box's own key path always wins |
-| `-monitor-only` | off | refuse the web UI's actions on the boxes (`PMSS_MONITOR_ONLY=1`): torrent, client, discovery, container and transfer actions answer 403 and their controls are hidden; monitoring runs as usual. Adding, editing and removing boxes, alerts, settings, refresh, du and log reads still work. It limits this interface, not the SSH keys it holds: see *Security and hardening* |
+| `-monitor-only` | off | refuse the web UI's actions on the boxes (`PMSS_MONITOR_ONLY=1`): torrent, client, discovery, container, transfer and password actions answer 403 and their controls are hidden; monitoring runs as usual. Adding, editing and removing boxes, alerts, settings, refresh, du and log reads still work. It limits this interface, not the SSH keys it holds: see *Security and hardening* |
 | `-log` | `info` | `debug`, `info`, `warn`, `error` |
 | `-allowed-hosts` | none | extra Host header names to serve, comma-separated, e.g. the name a reverse proxy uses; the listen addresses and localhost are always allowed, and on a wildcard bind (`0.0.0.0`, `::`) so is any IP address |
 | `-base-path` | none | URL prefix when a reverse proxy serves the dashboard under a sub-path and forwards it unchanged, e.g. `/fleet` (then open `https://proxy/fleet/`); leave unset if the proxy strips the prefix before forwarding |
@@ -197,9 +244,8 @@ Flags, or the matching environment variables `PMSS_LISTEN`, `PMSS_DATA`,
 
 ### Encrypting stored credentials
 
-Box SSH passwords, qBittorrent WebUI passwords, the Pulsed Media API key
-and the pmdb.fyi upload key live in the SQLite file, as do two settings that
-may carry a token: each box's qBittorrent start command and the qBittorrent
+Box SSH passwords, qBittorrent WebUI passwords and the Pulsed Media API key
+live in the SQLite file, as do two settings that may carry a token: each box's qBittorrent start command and the qBittorrent
 download URL. By default they are in plain text, protected by the file's
 mode (0600 in a 0700 directory). To encrypt them, give the dashboard a
 secret from outside the data directory:
@@ -472,7 +518,7 @@ A complete unit, `~/.config/containers/systemd/pmss-fleet-manager.container`:
 Description=PMSS Fleet Manager
 
 [Container]
-Image=ghcr.io/alteredparadox/pmss-fleet-manager:1.12
+Image=ghcr.io/alteredparadox/pmss-fleet-manager:1.19
 ContainerName=pmss-fleet-manager
 PublishPort=127.0.0.1:8080:8080
 Volume=pmss-fleet-data:/data
@@ -538,8 +584,8 @@ removes the saved SSH password; a checkbox removes the saved WebUI password.
 Over the API, an edit (`PUT /api/boxes/{id}`) must carry the record's
 `revision` as `GET` returned it; a stale one is refused with 409 and the
 current record, which the edit form reloads into itself. Every request
-that acts on a box (torrent, client, discovery, container and transfer actions,
-adding torrents) must carry `?rev=` with the box's `box_rev` from
+that acts on a box (torrent, client, discovery, container, transfer and
+password actions, adding torrents) must carry `?rev=` with the box's `box_rev` from
 `GET /api/state`: 400 without it, 409 when the box was edited since.
 An edit that moves the box to another host, port or account, or forgets
 the pinned host key, starts it over as a new machine: nothing the old one
@@ -667,19 +713,108 @@ could not be read on an otherwise good poll (quota command hung, traffic
 file missing, docker daemon down) is kept rather than resolved and re-raised;
 switching a source off for the box resolves its alerts.
 
+### Changing an account's password
+
+Pulsed Media sets one password when it creates an account and keeps it
+readable in its client panel. PMSS puts that password in three places on
+the box, and the *password* button on a box's page sets a new one in each
+you tick:
+
+| place | what uses it | how it is changed | what is sent to the box |
+|---|---|---|---|
+| Linux account | SSH, SFTP, FTP | the box's own `passwd`, the only way a tenant has; it asks for the current password | the current and the new password, as input to `passwd` |
+| `~/.lighttpd/.htpasswd` | ruTorrent, the file manager and the other pages under `/user-<name>/`, WebDAV | the account's line is replaced, every other line and the file's mode kept | a bcrypt hash made by the dashboard (`$2y$`, as PMSS writes it) |
+| `qBittorrent.conf` | the qBittorrent WebUI | the `Password_PBKDF2` line is replaced (in `[Preferences]`, and in `[WebUI]` where qBittorrent 5.3 moved it) | a PBKDF2 hash made by the dashboard |
+
+The two passwords `passwd` needs travel inside the script the dashboard
+sends on the SSH session's input, in a here-document that the box's
+`/bin/sh` (dash, on Debian) hands to `passwd` through a pipe: they are
+never part of a command line, an environment or a file on the box. A box
+whose `/bin/sh` is bash, zsh or ksh is refused, since those may write a
+here-document to a temporary file. The two hashes go the same way and are
+handled by shell builtins only. For the web panel and qBittorrent the
+password itself never leaves the dashboard. Both files are replaced by a
+copy renamed over them, and only after every line of the copy was written
+and counted: an account that is out of space or over its disk quota keeps
+its old file and is told so.
+
+The account goes first. If `passwd` refuses (a wrong current password, a
+new one its rules reject: its own reason is shown), nothing else is
+touched, so the three do not drift apart by accident. Each place is then
+reported on its own: changed, not changed and why, skipped (the box has no
+such file, or qBittorrent has no WebUI password set), or outcome unknown.
+If the connection drops while `passwd` runs, one SSH login with the new
+password, on a fresh connection, settles whether it took; when even that
+cannot be tried, the result says that either password may be the valid
+one. What already changed is unticked in the form, so a second try covers
+only what is left.
+
+qBittorrent writes its whole configuration from memory when it exits, so
+the hash is written while no `qbittorrent-nox` of the account runs: a
+running client is asked to exit, waited for (up to a minute), the file is
+rewritten and read back, and the client is started again with the box's
+start command (a panel-managed one is left to Pulsed Media's watchdog).
+If something starts the client in the moment between its exit and the
+write, it is stopped and the file written once more. The edit is refused
+while an interrupted save (`qBittorrent_new.conf`) is pending, which
+qBittorrent would load in place of the edited file.
+
+Where the dashboard itself logs in with the password that changed (a
+saved SSH password, saved WebUI credentials), the saved one is replaced in
+the same step and the box reconnects with it. If that save fails, the
+result says so in red: the box then has a password the dashboard does not
+know, and its next connection is refused until you enter it on the edit
+page. A box that authenticates with a key keeps no copy of the new
+password at all, so type the current one from Pulsed Media's panel and
+keep the new one in your password manager; the *generate* button makes a
+20-character one and shows it for that purpose. With saved WebUI
+credentials the dashboard goes on sending that password to qBittorrent at
+each login, over the SSH tunnel, as it did before.
+
+Limits worth knowing:
+
+- Pulsed Media's panel is not told. It keeps showing the old password,
+  and a password reset from their side (or a reprovision) sets theirs
+  again in all three places.
+- The new password is 8 to 72 printable ASCII characters (bcrypt reads no
+  more than 72 bytes; HTTP, FTP and SSH clients disagree about how
+  anything else is encoded), and the box's `passwd` applies its own rules
+  on top.
+- Deluge and Transmission are not touched: PMSS gives Deluge a generated
+  service password of its own and runs Transmission without one. A
+  qBittorrent in a container, or one started with its own `--profile`,
+  keeps its configuration elsewhere and is not found.
+- `passwd` stores the new Linux password in the system's default scheme
+  (yescrypt on Debian 11 and later), not the bcrypt PMSS writes; logins do
+  not care.
+- Refused in monitor-only mode, like every other action on a box.
+
+Over the API: `POST /api/boxes/{id}/password?rev=<box_rev>` with
+`{"current":"…","new":"…","targets":["account","web","qbt"]}`; `current`
+may be blank when an SSH password is saved. The answer lists each target
+with `changed`, `failed`, `skipped` or `unknown` and a reason, the saved
+logins that were replaced, and a warning if one could not be.
+
 ### Copying between boxes
 
-The transfers tab copies one directory from this box into a **new**
-directory on another box. Pick the folder to copy with *browse* (or type
-its path), choose the destination box, browse to an existing folder there
-(or type it) and name the new folder. *Review copy* resolves both paths on
-their boxes and shows them exactly, with the reminder that the source is
-left untouched; *start copy* then sets it up and scrolls to its progress
-card. The picker lists one folder's subfolders at a time (at most 1000,
-symlinks not followed), never leaves the account's home, and shows no files. The data goes straight from box to box (Pulsed
-Media does not charge for internal traffic); the dashboard only sets the
-copy up, starts it and reads its status. This is copy only: no move, no
-sync, no `--delete`, no queue, no retries.
+The transfers tab copies, or moves, one directory from this box to another
+box. Pick
+the folder to copy with *browse* (or type its path), choose the
+destination box, browse to an existing folder there (or type it), and say
+where the copy goes: into a **new folder** inside it, which you name and
+which must not exist yet; or **straight into that folder**, either
+**keeping** the files already there (only what is missing is copied) or
+**replacing** those that differ in size or modification time (the previous
+version is lost; identical files are skipped). *Review copy* resolves both
+paths on their boxes and shows them exactly, with the chosen rule and the
+reminder that the source is left untouched; *start copy* then sets it up
+and scrolls to its progress card. The picker lists one folder's subfolders
+at a time (at most 1000, symlinks not followed), never leaves the
+account's home, and shows no files. The data goes straight from box to box
+(Pulsed Media does not charge for internal traffic); the dashboard only
+sets the copy up, starts it and reads its status. Ticking *move* removes
+the source afterwards (see *Moving*, below). There is no sync, no
+`--delete`, no queue and no retries.
 
 How it is authenticated, per copy:
 
@@ -688,12 +823,13 @@ How it is authenticated, per copy:
    leaves that directory and is deleted when the copy ends.
 2. The dashboard adds the public half to the destination's
    `~/.ssh/authorized_keys` as one line,
-   `restrict,expiry-time="<setup + 30 min>",command="/usr/bin/rrsync -wo -no-del -munge '<new dir>'"`:
-   no shell, no forwarding, no PTY; it can only write into the new
-   directory, cannot read anything and cannot delete; symlinks it sends are
-   munged on arrival, so even a source that turned hostile (it holds the
-   key) cannot use one to write outside the directory; no new login with
-   it after 30 minutes (rsync connects once, so a long copy is not cut off).
+   `restrict,expiry-time="<setup + 30 min>",command="/usr/bin/rrsync -wo -no-del -munge '<chosen dir>'"`:
+   no shell, no forwarding, no PTY; it can only write into the chosen
+   directory, cannot read anything and cannot use rsync's delete options;
+   symlinks it sends are munged on arrival, so even a source that turned
+   hostile (it holds the key) cannot use one to write outside the
+   directory; no new login with it after 30 minutes (rsync connects once,
+   so a long copy is not cut off).
    The file is edited under a lock by copy-and-rename; no other line is
    touched, and removal puts it back byte for byte (including `~/.ssh` and
    the file themselves if the copy created them).
@@ -720,27 +856,128 @@ when rsync's exit code says so, not when its percentage reaches the end;
 losing contact with the source shows "last seen", never a result. Its
 output is kept bounded on the box (a few KiB per job, however long it runs).
 
-Rules: both paths must resolve inside the account's home directory; the
-destination must not exist yet (it is created atomically, so collisions
-and two copies to one place are refused); the source may not overlap the
-dashboard's control directory `~/.config/pmss-fleet-manager`; symlinks and
-special files are skipped and counted, hard links arrive as separate files;
-one copy at a time per source box. Free space is shown as a hint, not
-checked: a copy that does not fit ends with "destination out of space or
-quota". Files that change during the copy may arrive inconsistent, and
+Rules: both paths must resolve inside the account's home directory; a new
+destination folder must not exist yet (it is created atomically, so a
+collision is refused); an existing destination folder must be writable
+and may not be the home itself, `~/.ssh`, `~/.config` or the dashboard's
+control directory `~/.config/pmss-fleet-manager`, nor contain or lie inside
+those, and may not contain any symlink (see below); the source may not
+overlap the control directory; symlinks and special files are skipped and
+counted, hard links arrive as separate files; one copy at a time per
+source box and per destination account. Free space is shown as a hint,
+not checked: a copy that does not fit ends with "destination out of space
+or quota". Files that change during the copy may arrive inconsistent, and
 files that vanish give "completed with warnings". A partial copy is never
 deleted. Cancel stops the copy: the files that arrived complete stay, the
 one in flight is discarded by rsync. Cancel stops the copy the dashboard
 started; it does not end other sessions opened with the job key while it
 was valid (only a compromised source could open one, and it could still
-only write into the new directory). A job binds to the
+only write into the chosen directory). A job binds to the
 account and machine it started on: after an edit that points a box record
 elsewhere, or forgets its pinned key, the job refuses to touch that box and
 lists what may need removing by hand. An unfinished copy whose source box
 was removed or now points elsewhere can be forgotten; the dashboard then
-says it may still be running and does nothing on either box. Cleanup that could not be confirmed
+says it may still be running and does nothing on either box. A source
+that simply stops answering (down, unreachable, or withholding its status)
+leaves the copy listed as "source not answering" after three minutes, and
+offers two recoveries that need no source, each on its own confirmation:
+"revoke destination key" removes the job's line from the destination's
+`authorized_keys` (a session already open keeps running, as the key's own
+30-minute expiry would have let it; no new login is possible afterwards;
+the action runs under the destination box's own revision, so it is there
+even after the source box record was deleted),
+and "stop tracking" forgets the job here, which frees the source box and
+the destination account for new transfers. Stopping tracking is never
+automatic and is not implied by the key's expiry: the copy, or a move's
+removal step, may still be running on the source, and a later move into
+the same account would not know files may still be landing there; the
+confirmation says so. Cleanup that could not be confirmed
 (a box unreachable when the copy ended) is shown as "credential cleanup
 needed" with a retry button, never as a failed copy.
+
+Copying into an existing folder, in detail. Nothing that is only on the
+destination is ever removed, in either rule. The copy does not set the
+folder's (or its subfolders') timestamps to the source's; a folder's own
+time still moves when a file lands in it, as with any write. *Replace*
+decides by size and modification time, rsync's quick check: a file that
+differs with the same size and time is left alone, so this is not content
+verification. A file and a folder of the same name, one on each side, is
+a name conflict: with *keep* both are left as they are and counted (a
+source folder meeting a destination file then has its own files fail, so
+that copy ends "partial"); with *replace* a destination file gives way to
+the source's folder, an empty destination folder to the source's file,
+and a non-empty one fails that item ("partial", the rest arrives). Stop
+anything using the destination folder too: a torrent client seeding a
+file that gets replaced fails its checks. After a hard kill (a reboot)
+rsync's temporary files (`.name.XXXXXX`) can be left in the folder.
+
+Moving. A move is the same copy, run by the same job on the source, with
+one more step once rsync has exited 0: the regular files in the source
+folder that were not modified since the copy started are deleted, then
+the folders that leaves empty, the source folder itself included. Nothing
+is removed after any other outcome: a partial copy (code 23), files that
+vanished (24), a cancel, a failure or an interrupted runner all leave the
+source exactly as it is, and the result says so. Exit code 0 is the check:
+rsync verifies every file it transfers against a whole-file checksum on
+arrival, retransmits one that fails and reports the failure in its exit
+code, so a second pass over the data would prove nothing more (and could
+not reuse the job key, which takes no new login 30 minutes after setup).
+What that code does not cover is handled by what the removal leaves
+behind: a file modified after the copy started (something still writing
+to the source) may differ from what arrived, so it stays; symlinks and
+special files are never copied, so they stay; anything that could not be
+deleted stays; and a folder holding any of these stays with them. The
+card then reads "moved, source not empty" and the result counts the
+entries left. A move into an existing folder may *replace* but not *keep*:
+a kept destination file may differ from the source's, whose only copy the
+removal would then discard, so that combination is refused. *Replace*
+skips files identical to the destination's by size and modification time
+without transferring them, rsync's rule, and the removal trusts it; that
+also makes a repeated move cheap after a cancel or a failure. The removal
+cannot be cancelled once it begins (every file it deletes is on the
+destination by then); a dashboard restart or lost contact does not affect
+it, since the runner on the source does it. The removal deletes by
+timestamp, not from a list of what rsync sent, so the dashboard keeps its
+own copies away from a move's source account: while a move from an
+account runs, nothing is copied into that account (a copy arriving with
+its old timestamps could otherwise be removed without ever having been
+copied on), and a move does not start from an account a copy is still
+writing into; both are refused with a message until the other job ends.
+In practice: for as long as a move runs (hours, for terabytes), the box
+it runs from takes no other transfer in, even into an unrelated folder;
+copies from it, and transfers between other boxes, are not affected.
+Stop anything else writing to the source first, as for a copy: a program
+that writes files with an old modification time (a client that preserves
+timestamps) could have one removed that was never copied.
+
+Why an existing folder may not contain symlinks: `-munge` neutralises the
+links the copy *writes*, not one already there. Through a link already in
+the folder, a source that turned hostile (it holds the job key) can name
+the link's parent as rsync's partial directory and cut the transfer,
+leaving a file of its choosing where the link points, for instance over
+`~/.ssh/authorized_keys` (reproduced; the test suite keeps the case). The
+claim therefore walks the folder (bounded to 60 s on the box, failing
+closed: an unfinished or failed walk refuses) and refuses one with any
+symlink, or any file that has a name outside the folder (a hard link: the
+file is the same one under both names, and with `--inplace` such a source
+writes it, so the outside name would change too; reproduced against
+rsync/rrsync 3.5.0 in the 2026-11 security audits, and the test suite
+keeps that case as well). The walk counts each hard-linked file's names
+inside the folder against its link count, so a library that hard-links
+within the chosen folder (cross-seeding, Sonarr and Radarr imports)
+passes, and only a file with a name elsewhere refuses; choose the folder
+that holds all its names, or copy into a new one. The walk is a
+setup-time check against links present when the job is set up; the
+destination account's own processes are trusted, since they already own
+the data, and a link one of them creates afterwards is not covered. What such a source can
+still do inside the chosen folder: overwrite or remove anything (rrsync
+blocks the delete options, not `--force` or `--inplace`), whatever the
+rule chosen (the keep/replace rule is the copy's own behaviour, not
+enforced by the destination; rrsync 3.3.0+ could enforce *keep* with
+`-no-overwrite`, which the boxes' 3.2.7 lacks; Debian 12's security
+update carries 3.5.0, and CI tests both). The dashboard's own copy
+replaces by rename and never writes through a link. With the folder
+holding neither kind of link, nothing outside it is reachable.
 
 ## Security and hardening
 
@@ -788,7 +1025,7 @@ These are the design decisions that came out of it.
   are reused only for the exact host, port and user they were saved for;
   moving a box means re-entering them.
 - **Secrets on disk.** Box credentials, the Pulsed Media API key, the
-  pmdb.fyi upload key, the qBittorrent start commands and download URL are
+  qBittorrent start commands and download URL are
   stored in the SQLite file, which is created mode 0600 before SQLite opens
   it so the -wal and -shm side files inherit the mode; the data directory
   is created 0700. They are plain text unless a secret is configured
@@ -799,53 +1036,82 @@ These are the design decisions that came out of it.
   limits are under *Encrypting stored credentials*. Prefer SSH keys or the
   agent regardless. Neither key is ever sent to the browser and passwords
   are never serialised.
+
+- **A password change sends a hash wherever a hash will do.** Changing an
+  account's password writes a bcrypt hash to the web panel's password file
+  and a PBKDF2 hash to qBittorrent's configuration, both computed on the
+  dashboard; only the Linux account needs the password itself, because a
+  tenant can only change it through the box's `passwd`. That one travels
+  as `passwd`'s input inside the SSH session, never as a command-line
+  argument, an environment variable or a file, and a box whose `/bin/sh`
+  might spool a here-document to disk is refused. Neither password is
+  logged, echoed in an answer or kept in an error; text read back from the
+  box is scrubbed of both before it is shown. Root on the shared host can
+  still read a process's memory or wrap `passwd`: this keeps the password
+  out of the places other tenants and routine logging can see, and out of
+  Pulsed Media's panel, not out of reach of the host's administrator.
 - **The hardware catalogue is untrusted input.** With the pmdb.fyi
   integration on, the dashboard reads a third-party service that could be
-  compromised or replaced. Its list is bounded in size and read for one
-  fact only (which DNS-shaped hostnames exist; odd rows are skipped), the
-  bytes counted are the entity's before any content decoding (compression
-  is never asked for and a compressed answer is refused rather than
-  decoded, since a gzip stream of any length can unpack to two bytes;
-  transfer framing is bounded by Go's parser and the request deadline), no
-  text from any
-  response is kept, logged or shown (the service knows the shared upload
-  key and could echo it in any encoding; an error is a fixed message or a
-  status code), every request has its own HTTP/1.1 connection that is
-  never reused, whatever the server answers (bytes a server sends after
-  the answer it declared would otherwise be found on an idle connection
-  and quoted into Go's standard logger, below anything the code can
-  intercept; over HTTP/2 the byte caps would count data after framing and
-  a stream's clean-up writes have no deadline of their own),
-  the list is streamed with a hard row cap so a
-  flood of tiny elements costs no more than its bytes, response headers
-  are capped small and a submission's answer is its status code alone
-  (the body is never read, so an acceptance cannot be turned into a
-  failure by what follows it), a transport failure or a redirect is
-  reported as a fixed message rather than Go's own text (which would
-  carry a Location the service controls), redirects are refused, one run
-  has a total time budget, a submission budget and stops at a rate limit
-  or a service failure, every list failure holds the next runs for an
-  hour, the automatic cost is bounded whatever the service sends (a check
-  after an inventory fetches the list only while a host still needs
-  deciding and at most every ten minutes; the six-hourly check and "check
-  now" always fetch unless a hold applies), and the only decision its
-  answer drives is whether
-  a host is submitted, once: a host seen listed, accepted or reported as
-  existing is settled for the life of the process, whatever a later list
-  says, and a list that arrived in full counts even when the run it was
-  fetched for was reset meanwhile. It cannot change what is collected or
-  shown about a box. What a
-  compromised catalogue can still do is inherent in talking to it: lie
-  about which hosts are listed (so a host is submitted, or not), refuse or
-  throttle, and see the request itself.
+  compromised or replaced. Its answers are bounded in size and read for a
+  few facts only (which DNS-shaped hostnames exist, with odd rows skipped;
+  the plan names it accepts; the numbers, booleans and four strings of one
+  host's row), the bytes counted are the entity's before any content
+  decoding (compression is never asked for and a compressed answer is
+  refused rather than decoded, since a gzip stream of any length can unpack
+  to two bytes; transfer framing is bounded by Go's parser and the request
+  deadline), no text from any response is kept in state, logged or shown
+  (an error is a fixed message or a status code), every request has its own
+  HTTP/1.1 connection that is never reused, whatever the server answers
+  (bytes a server sends after the answer it declared would otherwise be
+  found on an idle connection and quoted into Go's standard logger, below
+  anything the code can intercept; over HTTP/2 the byte caps would count
+  data after framing and a stream's clean-up writes have no deadline of
+  their own), the list is streamed with a hard row cap so a flood of tiny
+  elements costs no more than its bytes, response headers are capped small
+  and a submission's answer is its status code alone (the body is never
+  read, so an acceptance cannot be turned into a failure by what follows
+  it), a transport failure or a redirect is reported as a fixed message
+  rather than Go's own text (which would carry a Location the service
+  controls), redirects are refused, one run has a total time budget, stops
+  at a rate limit or a service failure, and never attempts more than 25
+  submissions in ten minutes, every list failure holds the next runs for an
+  hour, and the automatic cost is bounded whatever the service sends (a
+  check after an inventory fetches the list only while a host is due and at
+  most every ten minutes; the six-hourly check and "check now" always fetch
+  unless a hold applies). What the catalogue says decides two things: the
+  standing shown for a host (listed or not), and what travels back to it
+  when a submission of ours lacks a value its row has, because the
+  catalogue replaces a host's row whole and an omitted value becomes
+  unknown for everyone: a number or boolean from its row is repeated as it
+  is, a string only when it passes the catalogue's own text rule (otherwise
+  the host is skipped and shown as such, never posted with the value
+  missing). Whether a host is submitted is decided by the dashboard's own
+  receipts (the row it built, the identifier, the time), never by the
+  catalogue's list, so a list that lies cannot make the fleet post again. It
+  cannot change what is collected or shown about a box. What a compromised
+  catalogue can still do is inherent in talking to it: misreport which
+  hosts are listed, hand back made-up numbers for a host's unknown fields
+  (which are then posted for that host), refuse or throttle, and see the
+  request itself.
 - **Bounded everything.** SSH dials, handshakes (including the agent),
   sessions and remote commands are bounded by contexts; a hung `quota` is run
   through a detached helper so it cannot stall the probe; remote stdout is
-  capped at 16 MiB; error texts and alert titles are clipped; directory
-  listings keep the 500 largest entries. The Docker container list is
-  bounded by that body cap and a container count, not per container (names,
+  capped at 16 MiB, and the probe's at 6 MiB (its sections add up to about
+  3 MiB at the very most; a box that sends more fails its poll, whatever
+  was kept, and an overrun that then hangs is an overrun, not a timeout);
+  the probe's parsers bound their rows while reading, so a section filled
+  to the cap costs a small multiple of its size, not its row count's
+  (2026-11 audits); error texts and alert titles are clipped; directory
+  listings keep the 500 largest entries; the services feed may list a
+  thousand services, counted before they are decoded, and is refused
+  beyond that wherever it came from; the small-reply SSH calls (socket
+  tables, folder listings, job scripts) have their own output budgets;
+  an SSH key file must be a regular file under 64 KiB, checked before it
+  is opened, so a misconfigured path cannot stall a dial. The Docker container list is bounded
+  by that body cap and a container count, not per container (names,
   ports): only your own account's daemon writes it, and the cap keeps it
-  finite.
+  finite; the alerts it feeds are capped per box (above), and resolved
+  alerts are kept 30 days and at most 500 per box.
 - **Honest state across edits and restarts.** Failed polls are persisted too,
   so a box that is down comes back as down after a dashboard restart and its
   acknowledged alert stays acknowledged. An alert whose source could not be
@@ -857,8 +1123,8 @@ These are the design decisions that came out of it.
   reaching the box is not locked out, which is accepted for a dashboard
   with one operator.
 - **Monitor-only mode.** `-monitor-only` refuses, server-side, every action
-  on a box's torrents, clients, discovery settings and containers, and the
-  UI leaves those controls out. It is deny-by-default: a mutating route counts as box-changing unless
+  on a box's torrents, clients, discovery settings, containers, transfers
+  and password, and the UI leaves those controls out. It is deny-by-default: a mutating route counts as box-changing unless
   it is listed as touching only the dashboard's own records or only reading
   from a box, so a route added later is refused until it is classified. It
   restricts what this web interface can do, not what the SSH accounts can
@@ -900,8 +1166,9 @@ These are the design decisions that came out of it.
   crontab" from a failed read before it ever pipes into `crontab -`, saves
   the previous crontab first, replaces only lines that run nothing but the
   helper, and prints what it replaced. Downloads use curl, which refuses a
-  redirect to plain HTTP; the wget fallback relies on the source not
-  redirecting to http.
+  redirect to plain HTTP and bounds the size; without curl the install is
+  refused (the wget fallback followed such a redirect, which the 2026-11
+  audits reproduced, and every PMSS box has curl).
 
 ## Development
 
@@ -935,7 +1202,9 @@ data sources on a PMSS box and the package layout. The design mockup the UI
 follows is in `design/`.
 
 Set `PMSS_PMAPI_URL` to point the customer API client at a mock server when
-working on that feature.
+working on that feature, and `PMSS_PMPLANS_URL` likewise for the plan page
+reader (`internal/pmplans/testdata/eternal.html` is a copy of the page's card
+section).
 
 ## License
 
@@ -983,7 +1252,7 @@ every PR and `make license-headers` stamps any new file.
 
 ## Status
 
-1.13.1 is the current release. The code was written against five real Pulsed
+1.19.0 is the current release. The code was written against five real Pulsed
 Media boxes (KVM, Dragon-R, Mesitorvi N100, M1000) running PMSS with
 qBittorrent 5.2.x and 5.3.x and reviewed as described under *Security and hardening*.
 Other setups should work but have not been tried. Issues and pull requests
@@ -994,6 +1263,196 @@ checksums, and a matching container image on GHCR.
 
 Newest first; each release's full notes are on the
 [releases page](https://github.com/AlteredParadox/pmss-fleet-manager/releases).
+
+**1.19.0**
+
+- **Change an account's password from the box page.** Pulsed Media's setup
+  puts one provisioning password in three places and its client panel can
+  show it again. The new **password** button replaces it in the Linux
+  account (the box's own `passwd`), in `~/.lighttpd/.htpasswd` and in
+  qBittorrent's WebUI setting, then replaces the dashboard's own saved SSH
+  and WebUI logins where they used it. Only `passwd` receives the password
+  itself, on its input over SSH; the web panel and qBittorrent get a hash
+  computed on the dashboard, and qBittorrent is stopped for the edit and
+  started again. Nothing secret is put on a command line, in the
+  environment or in a file on the box. The account goes first, and a
+  refusal there leaves everything else untouched. Deluge and Transmission
+  keep their own credentials, and Pulsed Media's panel is not told. See
+  *Changing an account's password*. New API route
+  `POST /api/boxes/{id}/password`, refused in monitor-only mode.
+
+**1.18.1**
+
+- **Hardening notes from the 2026-11 audits.** The socket-table reads,
+  folder listings and transfer job scripts run under their own SSH output
+  budgets instead of the transport's 16 MiB; an SSH key file must be a
+  regular file under 64 KiB, checked before it is opened; one alert
+  evaluation logs at most ten new alerts individually and counts the rest.
+  The fleet-wide hook lock the audits flagged was re-measured with the
+  container-alert cap in place: 9 ms for a box reporting 2,000 rotating
+  containers, against 28 s before the cap, so it stays as it is.
+
+**1.18.0**
+
+- **A transfer whose source stops answering can be recovered.** After three
+  minutes without a status read the copy shows "source not answering" and
+  offers, each on its own confirmation, to revoke the job's key line on the
+  destination and to stop tracking the job, which frees both accounts for
+  new transfers. Before, such a job could only be closed by editing or
+  deleting the source box record, and its key line was never removed
+  (2026-11 audits). Neither action claims the copy ended: the confirmation
+  says it may still be running, and a move's removal step with it. New
+  route `POST /api/boxes/{dst}/transfers/{tid}/revoke-key` (with the
+  destination's `?rev=`; refused in monitor-only mode).
+- **qBittorrent downloads need curl.** The wget fallback followed a
+  redirect from https to plain http (reproduced by the 2026-11 audits);
+  with a custom URL and no release digest that put an unauthenticated
+  download through the checks and into `~/bin`. The installer now refuses
+  without curl, which every PMSS box has. The container image's Dockerfile
+  frontend is pinned by digest like its base images.
+
+- **Input bounds from the 2026-11 security audits.** Container alerts are
+  capped at twenty per box plus one alert counting the rest (an open alert
+  whose container still fails is always kept, acknowledgement included),
+  and resolved alerts are bounded at 500 per box as well as by age, so a
+  box inventing two thousand container names a poll no longer adds two
+  thousand rows a poll or pushes other boxes' alerts out of the listing.
+  The probe's stdout is budgeted at 6 MiB instead of the transport's
+  16 MiB, an overrun fails the poll even when it ends in a hang, and the
+  process, log and directory parsers bound their rows while reading
+  instead of trimming afterwards. The Pulsed Media services feed is
+  refused beyond a thousand services, counted before decoding, and the
+  byte cap now applies to the cached copy too.
+- **Transfer hardening from the 2026-11 security audits.** An existing
+  destination folder is also refused when a file in it has a name outside
+  the folder (a hard link: with `--inplace` a source that turned hostile
+  writes that outside name too; links within the folder, as a seedbox
+  library makes them, pass). A line starting `ERR ` inside rsync's copied
+  stderr no longer reads as the job script refusing, which could keep a
+  finished job active with no way to close it. A co-tenant's listener on
+  `[::ffff:0.0.0.0]` counts as reachable from 127.0.0.1, so the port-owner
+  check sees it like one on `0.0.0.0`.
+
+**1.17.1**
+
+- **No "firewalled" alert for an idle qBittorrent.** libtorrent reports
+  `firewalled` until the first peer connects inbound, and with no torrents
+  no peer can learn the port, so an idle client stays firewalled for good
+  whatever the port (one box sat so for eleven days). A client with no
+  torrents is no longer timed or alerted on that status; the ten-minute
+  clock starts with its first torrent. The overview says "firewalled (no
+  torrents yet)" without a warning colour. `disconnected` (no listen
+  socket) is alerted as before.
+
+**1.17.0**
+
+- **Moving a folder to another box.** The transfers tab's form has a
+  *move* option: the same box-to-box copy, and once rsync has exited 0
+  (every file delivered and checked against its whole-file checksum) the
+  runner on the source deletes the source folder's regular files not
+  modified since the copy started and the folders that leaves empty. Any
+  other outcome, a cancel included, leaves the source as it is; symlinks,
+  special files and files changed meanwhile stay behind and are counted
+  ("moved, source not empty"). Not with *keep* (a kept destination file
+  may differ from the source's); while a move runs nothing is copied into
+  its source account, and a move does not start from an account still
+  receiving a copy. `POST /api/boxes/{id}/transfers` takes `move`;
+  transfers carry `move`, `stage` and `move_state` (stored with the
+  result); the `transfers` table gains `move` and `move_state`. See
+  *Moving* under *Copying between boxes*.
+- CI runs the transfer tests on both rsync versions a Debian 12 box can
+  have: 3.2.7 (the bookworm suite, what the boxes run today) and 3.5.0
+  (bookworm-security since DSA-6282-1, what a box gets with its next
+  security update).
+
+**1.16.0**
+
+- **Plan I/O and CPU priority.** Every Pulsed Media plan has an I/O
+  priority and a CPU priority, weights on systemd's scale (Archive below
+  100, Standard from 100, Performance from 500, High from 1000) that
+  decide the box's share of the disk or the processor when the host is
+  busy. The customer API does not report them; the public plan page
+  (`https://pulsedmedia.com/eternal-vainamoinen.php`) prints them for
+  every plan on sale, so the dashboard reads that page (`GET` /
+  `POST /api/plans[/sync]`; body bounded, HTTP/1.1 only, no redirects,
+  nothing about the account sent) and matches its listings to each box's
+  plan name word by word, the way the API dresses names up ("Eternal
+  Väinämöinen - Seedbox 1TB R5 10G", "Dragon-R Trophy 100 Years
+  GiveAway"). A card tag (`IO 100 · CPU 500`), two overview rows marked
+  with their source, and a settings panel with the listings. Read on
+  demand, or on its own while an API key is set when a matched product is
+  missing from the last read (once per product, at least an hour apart).
+  A name the page sells twice with different priorities shows nothing;
+  plans no longer sold are not listed: type the weights on the box's edit
+  form (`io_weight` / `cpu_weight` on the box API, 0 = from the page),
+  which also overrides the page.
+- **Host iowait on the fleet view.** The card's title line and a table
+  column show the host's iowait from the last poll and its mean over the
+  dashboard's polls of the last 15, 30 and 60 minutes (the windows restart
+  with the dashboard; a window with no poll yet shows as unknown).
+  `host_sys.iowait` on the state.
+- The page fixture under `testdata/` is excluded from the AGPL header
+  check and from Sonar as data, not code.
+
+**1.15.0**
+
+- **Copies into an existing folder.** The transfers tab can put a copy
+  straight into a folder that already exists on the other box (`~/data`
+  to `~/data`), keeping the files already there or replacing those that
+  differ in size or time; a new folder stays the default. Existing files
+  kept and name conflicts are counted on the card and in the result. An
+  existing destination may not be the home, `~/.ssh`, `~/.config` or the
+  dashboard's control directory, and may not contain symlinks (a link
+  already there would let a compromised source place a file outside the
+  folder through rsync's partial directory; reproduced and tested); one
+  active copy per destination account. `POST /api/boxes/{id}/transfers`
+  takes `dst_mode` (`new`, `keep`, `replace`), transfers carry `dst_mode`,
+  `kept` and `conflicts`; the `transfers` table gains `dst_mode`. See
+  *Copying between boxes*.
+- CI also runs the transfer tests on Debian 12's rsync 3.2.7, the version
+  every PMSS box has (ubuntu-latest had moved to 3.4.1).
+- `AGENTS.md` states the working principles for agents editing this
+  repository (`CLAUDE.md` points at it).
+- The lint-only npm tree overrides `minimatch` to 11.0.5
+  (GHSA-g3hv-75wg-m249); third-party notices regenerated for
+  modernc.org/sqlite 1.61.1.
+
+**1.14.1**
+
+- **The catalogue's clock and storage figures are measured YABS's way.**
+  Most pmdb.fyi rows come from yabs.sh uploads, which report the live
+  clock from `/proc/cpuinfo` and the total of every local filesystem,
+  while the dashboard sent the nominal clock and the home filesystem, so
+  the two kinds of contributor kept replacing each other's figures. The
+  probe now measures those two the way yabs.sh does, only while the
+  integration is on (`PMSS_PMDB=1` in the probe; `host_sys.cpu_mhz_yabs`
+  and `disk_yabs`, carried over probes that did not ask), and the row
+  uses them when present. The clock, a live reading, is left out of the
+  change detection so a host with frequency scaling is not posted every
+  quarter hour; it rides along with the next submission, as on a YABS
+  upload. One deliberate difference: the storage total is printed as a
+  float, since the mawk of Debian 11 and 12 wraps yabs.sh's own `%d`
+  at 2 TiB, so a YABS upload from such a host can show less than the
+  dashboard does above that size. Each host is posted once more after
+  the upgrade, the storage figure having changed.
+
+**1.14.0**
+
+- **pmdb.fyi catalogue, second edition.** The catalogue dropped its upload
+  key and now takes a submission identifier, replaces a host's row on every
+  submission, and records KVM, operating system, account count and plan.
+  The dashboard follows: `pmdb_username` replaces `pmdb_upload_key` in the
+  settings (the stored key is deleted at the first start; a store with
+  encryption on vacuums once more, as the secrets inventory moves to 3),
+  every host is submitted once under the identifier and again only when
+  its facts change, after 30 days or under a new identifier (receipts in
+  the new `pmdb_submissions` table survive restarts), the row carries the
+  new fields from the probe's new inventory facts `host_sys.virt`,
+  `distro`, `arch`, `users` and `users_known`, and a submission that would
+  turn a value the catalogue holds into unknown first reads that value back
+  and repeats it, or skips the host. At most 25 submissions in ten minutes.
+  `GET /api/pmdb` hosts carry `listed`, `plan` and `submitted_at`, and the
+  settings page links each host to its catalogue page. (#153, #155)
 
 **1.13.1**
 

@@ -19,8 +19,8 @@
    the markup and wording they produce (internal/web/view_test.mjs): the
    overview's cpu / ram meters and host-share predicates, client
    availability and per-torrent controls, add summaries, table sorting,
-   the rTorrent DHT / PeX toggle wording and the box/revision a box control
-   carries. */
+   the rTorrent DHT / PeX toggle wording, the box/revision a box control
+   carries and the password panel's checks and result wording. */
 (() => {
 'use strict';
 
@@ -292,17 +292,32 @@ function rtDiscoveryOn(r) {
   return { labels, title: why.length ? `${why.join('; ')} — private trackers usually forbid these` : '' };
 }
 
-// transferState: how a box-to-box copy reads in the list. Whether it is
-// over and how it went come from the phase and the runner's exit code
-// (rc), never from rsync's percentage: its last line can say 99% after a
-// complete copy, or 100% before the copy has recorded a result.
+// transferState: how a box-to-box copy (or move) reads in the list.
+// Whether it is over and how it went come from the phase and the runner's
+// exit code (rc), never from rsync's percentage: its last line can say 99%
+// after a complete copy, or 100% before the copy has recorded a result. A
+// move's exit code 0 then reads with its removal's outcome (move_state:
+// "moved", or "left N" entries in the source); while the removal runs the
+// stage says so. A source that has stopped answering (source_unreadable)
+// reads as that: the copy may still be running there, the dashboard
+// cannot tell.
 function transferState(v) {
   const rc = v?.rc || '';
   switch (v?.phase) {
     case 'preparing': return { label: 'setting up', kind: '', over: false };
-    case 'running': return { label: v.scanning ? 'scanning' : 'copying', kind: '', over: false };
-    case 'unconfirmed': return { label: 'launch unconfirmed', kind: 'warn', over: false };
+    case 'running':
+      if (v.source_unreadable) return { label: 'source not answering', kind: 'warn', over: false };
+      if (v.move && v.stage === 'remove') return { label: 'removing the source', kind: '', over: false };
+      return { label: v.scanning ? 'scanning' : 'copying', kind: '', over: false };
+    case 'unconfirmed':
+      if (v.source_unreadable) return { label: 'source not answering', kind: 'warn', over: false };
+      return { label: 'launch unconfirmed', kind: 'warn', over: false };
     case 'finished':
+      if (rc === '0' && v.move) {
+        if (v.move_state === 'moved') return { label: 'moved', kind: 'ok', over: true };
+        if (String(v.move_state || '').startsWith('left ')) return { label: 'moved, source not empty', kind: 'warn', over: true };
+        return { label: 'copied, not moved', kind: 'warn', over: true };
+      }
       if (rc === '0') return { label: 'copied', kind: 'ok', over: true };
       if (rc === '24') return { label: 'copied with warnings', kind: 'warn', over: true };
       if (rc === 'cancelled') return { label: 'cancelled', kind: 'dim', over: true };
@@ -317,15 +332,16 @@ function transferState(v) {
 // failure.
 function transferCleanupLabel(v) {
   const done = v?.phase === 'finished' && (v.rc === '0' || v.rc === '24');
-  return done ? 'copy completed; credential cleanup needed: ' : 'cleanup owed: ';
+  return done ? `${v.move ? 'move' : 'copy'} completed; credential cleanup needed: ` : 'cleanup owed: ';
 }
 // startToast: what the page says once a start answered. Only a launch the
 // source confirmed is "started"; setup may still be going, or the launch
 // answer may have been lost (the card shows how it ends).
 function startToast(v) {
-  if (v?.phase === 'running') return ['copy started', 'ok'];
-  if (v?.phase === 'unconfirmed') return ['launch not confirmed yet; watch the copy\'s card', 'warn'];
-  return ['copy submitted; setup is still going, watch the copy\'s card', 'warn'];
+  const what = v?.move ? 'move' : 'copy';
+  if (v?.phase === 'running') return [`${what} started`, 'ok'];
+  if (v?.phase === 'unconfirmed') return [`launch not confirmed yet; watch the ${what}'s card`, 'warn'];
+  return [`${what} submitted; setup is still going, watch the ${what}'s card`, 'warn'];
 }
 // transferMeter: the progress bar's width, rsync's own estimate; full only
 // once the exit code says the copy succeeded.
@@ -365,14 +381,37 @@ function newFolderError(name) {
   if (new globalThis.TextEncoder().encode(n).length > 255) return 'the name is too long';
   return '';
 }
+// Destination modes (the server's xferMode*): "new" is a folder the copy
+// creates inside the chosen one; "keep" and "replace" are the chosen
+// folder itself, with files already there kept or replaced when they
+// differ in size or time. A copy from before 1.15.0 carries '' (new).
+function transferMode(mode) { return mode === 'keep' || mode === 'replace' ? mode : 'new'; }
+// transferModeLabel: how a copy's destination reads on its card ('' for a
+// new folder, the usual case).
+function transferModeLabel(v) {
+  switch (transferMode(v?.dst_mode)) {
+    case 'keep': return 'existing folder; files already there kept';
+    case 'replace': return 'existing folder; files that differ replaced';
+    default: return '';
+  }
+}
 // transferRequest: the start-copy body, from a confirmation (see
 // transferConfirmation). Paths are the ones the boxes resolved and the
 // operator confirmed; the revisions are the ones those listings were read
 // under, never the boxes' state at submit time: a box edited since
 // (perhaps to another machine) is refused with 409 instead of being
-// copied from or to (fred on PR 142).
+// copied from or to (fred on PR 142). move asks for the source to be
+// removed after a clean copy.
 function transferRequest(c) {
-  return { dst_box: Number(c.dstBox), dst_rev: Number(c.dstRev) || 0, src_path: String(c.srcPath), dst_path: joinPath(c.dstParent, c.name) };
+  const mode = transferMode(c.mode);
+  return { dst_box: Number(c.dstBox), dst_rev: Number(c.dstRev) || 0, src_path: String(c.srcPath),
+    dst_path: mode === 'new' ? joinPath(c.dstParent, c.name) : String(c.dstParent), dst_mode: mode, move: c.move === true };
+}
+// moveError: why a move cannot start with this mode ('' when it can): a
+// kept destination file may differ from the source's, whose only copy the
+// removal would then discard. The server refuses it too.
+function moveError(move, mode) {
+  return move && transferMode(mode) === 'keep' ? 'a move cannot keep the destination\'s files (a source file would be discarded for one that may differ); choose a new folder or replace' : '';
 }
 // draftAfterStart: the form to keep once a start answers. Only the draft
 // that started is reset; one the operator opened meanwhile (another box's
@@ -381,17 +420,29 @@ function draftAfterStart(current, started, blank) {
   return current === started ? blank : current;
 }
 // transferConfirmation: what the confirmation step shows, from the two
-// resolved listings (source folder, destination parent) and the name.
-function transferConfirmation(srcBox, srcList, dstBox, dstList, name) {
-  const dstPath = joinPath(dstList.path, name);
+// resolved listings (source folder, destination folder), the name of the
+// new folder (mode new), the mode, and whether this is a move (the source
+// removed after a clean copy).
+function transferConfirmation(srcBox, srcList, dstBox, dstList, name, mode, move) {
+  mode = transferMode(mode);
+  move = move === true;
+  const dstPath = mode === 'new' ? joinPath(dstList.path, name) : dstList.path;
+  const how = {
+    new: 'a new folder, created for this copy',
+    keep: 'an existing folder; files already there are kept, only what is missing is copied; nothing there is removed',
+    replace: 'an existing folder; files that differ in size or time are replaced and the previous version is lost; files only there are kept',
+  }[mode];
+  const source = move
+    ? `Then the source is removed: once rsync reports every file delivered and checked (exit code 0), the files in ${srcList.path} on ${srcBox.name} are deleted and the folder with them. Files changed since the copy started, symlinks and special files (never copied) are left there, and so is the folder if anything stays. Any other outcome, a cancel included, leaves the source as it is.`
+    : `The source stays untouched: nothing in ${srcList.path} on ${srcBox.name} is moved, changed or deleted.`;
   return {
     srcBox: srcBox.id, srcRev: srcList.box_rev, srcPath: srcList.path,
-    dstBox: dstBox.id, dstRev: dstList.box_rev, dstParent: dstList.path, name,
-    exists: (dstList.dirs || []).includes(name),
+    dstBox: dstBox.id, dstRev: dstList.box_rev, dstParent: dstList.path, name, mode, move,
+    exists: mode === 'new' && (dstList.dirs || []).includes(name),
     lines: [
       `from ${srcBox.name}: ${srcList.path}/ (its contents)`,
-      `to ${dstBox.name}: ${dstPath}/ (a new folder, created for this copy)`,
-      `The source stays untouched: nothing in ${srcList.path} on ${srcBox.name} is moved, changed or deleted.`,
+      `to ${dstBox.name}: ${dstPath}/ (${how})`,
+      source,
     ],
   };
 }
@@ -405,5 +456,73 @@ function resyncLoads(view, tab, selId) {
   return [];
 }
 
-globalThis.pfmView = { hostShare, ramHostShare, cpuQuotaMeter, ramLimitMeter, pctFine, clientTotals, torrentControls, rateSourceLabel, clientAvailability, clientActionable, showClient, torrentsTab, addSummary, nextSort, sortTorrents, rtDiscovery, rtDiscoveryState, rtDiscoveryHint, rtDiscoveryToast, rtDiscoveryOn, boxRef, boxPath, transferState, transferCleanupLabel, startToast, transferMeter, transferRequest, resyncLoads, homeLabel, joinPath, parentRel, newFolderError, transferConfirmation, draftAfterStart };
+/* ----- changing an account's password (the box page's password panel) ----- */
+// The characters PMSS draws its own account passwords from: letters and
+// digits without the look-alikes, plus - and _ away from the ends.
+const PW_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_';
+// genPassword draws n characters from randomBytes(count) (the browser's
+// crypto.getRandomValues). A byte that would make the first characters of
+// the alphabet likelier than the rest is thrown away, not folded in.
+function genPassword(randomBytes, n = 20) {
+  let out = '';
+  while (out.length < n) {
+    for (const b of randomBytes(2 * n)) {
+      const size = out.length === 0 || out.length === n - 1 ? PW_ALPHABET.length - 2 : PW_ALPHABET.length;
+      if (b >= 256 - (256 % size)) continue;
+      out += PW_ALPHABET[b % size];
+      if (out.length === n) break;
+    }
+  }
+  return out;
+}
+// passwordProblem: why the server would refuse pw as a new password
+// (collect.ValidNewPassword), or ''.
+function passwordProblem(pw) {
+  pw = String(pw ?? '');
+  if (pw.length < 8) return 'the new password must be at least 8 characters';
+  if (pw.length > 72) return 'the new password must be at most 72 characters';
+  if (!/^[\x20-\x7e]*$/.test(pw)) return 'the new password may hold printable ASCII characters only: web, FTP and SSH clients do not agree on how any other character is sent';
+  if (pw.startsWith(' ') || pw.endsWith(' ')) return 'the new password must not start or end with a space';
+  return '';
+}
+const PW_TARGETS = ['account', 'web', 'qbt'];
+const PW_LABELS = { account: 'Linux account', web: 'web panel', qbt: 'qBittorrent WebUI' };
+// passwordFormError: what stops the form d ({cur, neu, t, saved}) from
+// being sent, or ''. saved: the dashboard holds an SSH password for the box.
+function passwordFormError(d) {
+  const targets = PW_TARGETS.filter((k) => d.t[k]);
+  if (!targets.length) return 'tick at least one place to change';
+  const p = passwordProblem(d.neu);
+  if (p) return p;
+  if (d.t.account && !d.cur && !d.saved) return 'enter the current password: the box asks for it before it sets a new one';
+  if (d.t.account && d.cur === d.neu) return 'the new password is the current one';
+  return '';
+}
+function passwordRequest(d) {
+  return { current: d.t.account ? d.cur : '', new: d.neu, targets: PW_TARGETS.filter((k) => d.t[k]) };
+}
+// passwordResultLines: one line per fixture of a result, then what the
+// dashboard did with its own saved logins. cls is the colour class.
+function passwordResultLines(r) {
+  const cls = { changed: 'ok', failed: 'bad', unknown: 'bad', skipped: 'muted' };
+  const word = { changed: 'changed', failed: 'not changed', unknown: 'outcome unknown', skipped: 'skipped' };
+  const lines = (r.steps || []).map((s) => ({ cls: cls[s.status] || 'warn', text: `${PW_LABELS[s.target] || s.target}: ${word[s.status] || s.status}${s.detail ? ` (${s.detail})` : ''}` }));
+  const saved = { ssh: 'SSH password', webui: 'WebUI password' };
+  if ((r.saved || []).length) lines.push({ cls: 'ok', text: `the dashboard's saved ${r.saved.map((k) => saved[k] || k).join(' and ')} now ${r.saved.length > 1 ? 'hold' : 'holds'} the new one` });
+  if (r.warning) lines.push({ cls: 'bad', text: r.warning });
+  return lines;
+}
+// draftAfterPassword: the form after a result. What changed is unticked,
+// so a second try covers only what is left (and no longer asks the box's
+// passwd to accept a current password that is now the old one); the typed
+// passwords leave the page once nothing is left to retry with them.
+function draftAfterPassword(d, r) {
+  const t = { ...d.t };
+  for (const s of r.steps || []) if (s.status === 'changed') t[s.target] = false;
+  const left = PW_TARGETS.some((k) => t[k]);
+  const accountDone = (r.steps || []).some((s) => s.target === 'account' && s.status === 'changed');
+  return { ...d, t, result: r, cur: accountDone || !left ? '' : d.cur, neu: left ? d.neu : '', show: left ? d.show : false };
+}
+
+globalThis.pfmView = { genPassword, passwordProblem, passwordFormError, passwordRequest, passwordResultLines, draftAfterPassword, hostShare, ramHostShare, cpuQuotaMeter, ramLimitMeter, pctFine, clientTotals, torrentControls, rateSourceLabel, clientAvailability, clientActionable, showClient, torrentsTab, addSummary, nextSort, sortTorrents, rtDiscovery, rtDiscoveryState, rtDiscoveryHint, rtDiscoveryToast, rtDiscoveryOn, boxRef, boxPath, transferState, transferCleanupLabel, startToast, transferMeter, transferRequest, resyncLoads, homeLabel, joinPath, parentRel, newFolderError, transferConfirmation, draftAfterStart, transferMode, transferModeLabel, moveError };
 })();
