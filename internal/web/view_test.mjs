@@ -295,7 +295,7 @@ test('a move may not keep the destination\'s files, and the confirmation says wh
   const sl = { box_rev: 5, path: '/home/u/dl/x', rel: 'dl/x' }, dl = { box_rev: 3, path: '/home/v/in', rel: 'in', dirs: [] };
   const c = V.transferConfirmation(src, sl, dst, dl, 'x', 'new', true);
   assert.equal(c.move, true);
-  assert.deepEqual(V.transferRequest(c), { dst_box: 7, dst_rev: 3, src_path: '/home/u/dl/x', dst_path: '/home/v/in/x', dst_mode: 'new', move: true });
+  assert.deepEqual(V.transferRequest(c), { dst_box: 7, dst_rev: 3, src_path: '/home/u/dl/x', dst_path: '/home/v/in/x', dst_mode: 'new', move: true, streams: 1 });
   assert.match(c.lines[2], /^Then the source is removed: once rsync reports every file delivered and checked \(exit code 0\), the files in \/home\/u\/dl\/x on pm1 are deleted/);
   assert.match(c.lines[2], /Any other outcome, a cancel included, leaves the source as it is/);
   // Anything but true is a copy, as every confirmation before 1.17.0.
@@ -305,6 +305,17 @@ test('a move may not keep the destination\'s files, and the confirmation says wh
     assert.equal(V.transferRequest(k).move, false, String(move));
     assert.match(k.lines[2], /^The source stays untouched/);
   }
+});
+
+test('parallel streams: 1, 2, 4 or 8 reach the request (anything else is 1), and the confirmation says what more than one means', () => {
+  const src = { id: 2, name: 'pm1' }, dst = { id: 7, name: 'pmstor01' };
+  const sl = { box_rev: 5, path: '/home/u/dl/x', rel: 'dl/x' }, dl = { box_rev: 3, path: '/home/v/in', rel: 'in', dirs: [] };
+  for (const [given, want] of [['4', 4], [8, 8], [2, 2], [1, 1], [3, 1], [16, 1], ['x', 1], [undefined, 1]]) {
+    const c = V.transferConfirmation(src, sl, dst, dl, 'x', 'new', false, given);
+    assert.equal(V.transferRequest(c).streams, want, String(given));
+    assert.equal(c.lines.length, want > 1 ? 4 : 3, String(given));
+  }
+  assert.match(V.transferConfirmation(src, sl, dst, dl, 'x', 'new', false, 4).lines[3], /^in 4 parallel streams: .*folder modification times may not match/);
 });
 
 test('only a confirmed launch toasts "copy started" (daybreak review)', () => {
@@ -335,7 +346,7 @@ test('the start-copy body uses the confirmed paths and the revisions they were l
   // names rev 3, so the server refuses with 409 instead of copying to the
   // record's new target.
   dst.box_rev = 4;
-  assert.deepEqual(V.transferRequest(c), { dst_box: 7, dst_rev: 3, src_path: '/home/u/dl/x', dst_path: '/home/v/in/x copy', dst_mode: 'new', move: false });
+  assert.deepEqual(V.transferRequest(c), { dst_box: 7, dst_rev: 3, src_path: '/home/u/dl/x', dst_path: '/home/v/in/x copy', dst_mode: 'new', move: false, streams: 1 });
   assert.equal(c.srcRev, 5);
 });
 
@@ -344,7 +355,7 @@ test('an existing destination folder is sent as itself, with its mode; the name 
   const sl = { box_rev: 5, path: '/home/u/data', rel: 'data' }, dl = { box_rev: 3, path: '/home/v/data', rel: 'data', dirs: ['x'] };
   for (const mode of ['keep', 'replace']) {
     const c = V.transferConfirmation(src, sl, dst, dl, 'x', mode);
-    assert.deepEqual(V.transferRequest(c), { dst_box: 7, dst_rev: 3, src_path: '/home/u/data', dst_path: '/home/v/data', dst_mode: mode, move: false });
+    assert.deepEqual(V.transferRequest(c), { dst_box: 7, dst_rev: 3, src_path: '/home/u/data', dst_path: '/home/v/data', dst_mode: mode, move: false, streams: 1 });
     assert.equal(c.exists, false, mode);
     assert.match(c.lines[1], /^to pmstor01: \/home\/v\/data\/ \(an existing folder; /);
   }
@@ -449,4 +460,214 @@ test('a password result is spelled out per fixture, and the form keeps only what
   const refused = V.draftAfterPassword(d, { steps: [{ target: 'account', status: 'failed' }, { target: 'web', status: 'skipped' }, { target: 'qbt', status: 'skipped' }] });
   assert.equal(refused.cur, 'old');
   assert.deepEqual(refused.t, d.t);
+});
+
+test('the Services table hides the statuses switched off and counts every status in the feed', () => {
+  const feed = [
+    { id: 1, status: 'Cancelled' }, { id: 2, status: 'Active' }, { id: 3, status: 'cancelled ' },
+    { id: 4, status: 'Suspended' }, { id: 5, status: 'Terminated' }, { id: 6, status: 'Active' },
+  ];
+  const all = V.serviceStatusFilter(feed, []);
+  assert.deepEqual(all.statuses.map((c) => [c.key, c.label, c.count, c.hidden]), [
+    ['active', 'Active', 2, false], ['suspended', 'Suspended', 1, false], ['cancelled', 'Cancelled', 2, false], ['terminated', 'Terminated', 1, false],
+  ], 'current statuses first, then by name; spelling variants are one status');
+  assert.equal(all.shown.length, 6);
+  const some = V.serviceStatusFilter(feed, ['cancelled', 'fraud']);
+  assert.deepEqual(some.shown.map((sv) => sv.id), [2, 4, 5, 6], 'feed order is kept');
+  assert.deepEqual(some.statuses.filter((c) => c.hidden).map((c) => c.key), ['cancelled'], 'a hidden status not in the feed has no toggle');
+  assert.equal(some.statuses.find((c) => c.key === 'cancelled').count, 2, 'a hidden status still shows how many rows it holds');
+  assert.deepEqual(V.serviceStatusFilter([], ['cancelled']), { statuses: [], shown: [] });
+  const odd = V.serviceStatusFilter([{ id: 1 }, { id: 2, status: 'constructor' }], ['']);
+  assert.deepEqual(odd.statuses.map((c) => [c.key, c.label, c.hidden]), [['', 'no status', true], ['constructor', 'constructor', false]]);
+  assert.deepEqual(odd.shown.map((sv) => sv.id), [2]);
+});
+
+test('the status toggles are lit while listed, escaped, and absent when there is nothing to choose', () => {
+  const { statuses } = V.serviceStatusFilter([{ status: 'Active' }, { status: 'Cancelled' }, { status: 'Cancelled' }], ['cancelled']);
+  const html = V.serviceStatusToggles(statuses);
+  assert.match(html, /<button class="on" aria-pressed="true" data-act="svc:status" data-status="active"[^>]*>Active 1<\/button>/);
+  assert.match(html, /<button class="" aria-pressed="false" data-act="svc:status" data-status="cancelled"[^>]*>Cancelled 2<\/button>/);
+  assert.equal(V.serviceStatusToggles(V.serviceStatusFilter([{ status: 'Active' }], []).statuses), '', 'one status, listed');
+  assert.equal(V.serviceStatusToggles([]), '');
+  assert.match(V.serviceStatusToggles(V.serviceStatusFilter([{ status: 'Active' }], ['active']).statuses), /data-status="active"/, 'the only status is hidden: the toggle brings it back');
+  const hostile = V.serviceStatusToggles(V.serviceStatusFilter([{ status: 'A' }, { status: '"><img src=x onerror=1>' }], []).statuses);
+  assert.ok(!hostile.includes('<img'), 'the status text is the API\'s and is escaped');
+  assert.match(hostile, /data-status="&quot;&gt;&lt;img src=x onerror=1&gt;"/);
+});
+
+test('toggling a status hides it, toggling again lists it', () => {
+  assert.deepEqual(V.toggleServiceStatus([], 'cancelled'), ['cancelled']);
+  assert.deepEqual(V.toggleServiceStatus(['cancelled', 'fraud'], 'cancelled'), ['fraud']);
+  const before = ['fraud'];
+  V.toggleServiceStatus(before, 'cancelled');
+  assert.deepEqual(before, ['fraud'], 'the stored list is not edited in place');
+});
+
+test('a box reads as name — user@host, with the port unless it is 22 (issue #197)', () => {
+  assert.equal(V.boxIdentity('stu', 'box-a.example.com', 22), 'stu@box-a.example.com');
+  assert.equal(V.boxIdentity('stu', 'box-a.example.com', 2222), 'stu@box-a.example.com:2222');
+  assert.equal(V.boxIdentity('stu', 'box-a.example.com', 0), 'stu@box-a.example.com', 'no port recorded: none shown');
+  assert.equal(V.boxIdentity('stu', '2001:db8::1', 2222), 'stu@[2001:db8::1]:2222', 'an IPv6 address with a port is bracketed');
+  assert.equal(V.boxIdentity('stu', '2001:db8::1', 22), 'stu@2001:db8::1');
+  assert.equal(V.boxIdentity('', '', 22), '');
+  assert.equal(V.boxLabel({ name: 'seedbox', user: 'stu', host: 'box-a.example.com', port: 22 }), 'seedbox — stu@box-a.example.com');
+  assert.equal(V.boxLabel({ name: 'stu@box-a.example.com', user: 'stu', host: 'box-a.example.com', port: 22 }), 'stu@box-a.example.com', 'a name that already is the identity is not doubled');
+  assert.equal(V.boxLabel({ name: 'pm1' }), 'pm1', 'no identity: the name alone');
+});
+
+test('boxes with the same name stay apart in the destination picker (issue #197)', () => {
+  const boxes = [
+    { id: 3, name: 'stu', user: 'stu', host: 'box-a.example.com', port: 22 },
+    { id: 4, name: 'stu', user: 'stu', host: 'box-b.example.com', port: 22 },
+    { id: 5, name: 'stu', user: 'stu', host: 'box-b.example.com', port: 2222 },
+  ];
+  const labels = V.boxChoices(boxes).map((c) => c.label);
+  assert.deepEqual(labels, ['stu — stu@box-a.example.com', 'stu — stu@box-b.example.com', 'stu — stu@box-b.example.com:2222']);
+  assert.equal(new Set(labels).size, 3);
+  const twice = V.boxChoices([boxes[0], { ...boxes[0], id: 9 }]);
+  assert.deepEqual(twice.map((c) => c.label), ['stu — stu@box-a.example.com (box #3)', 'stu — stu@box-a.example.com (box #9)'], 'one account added twice under one name: the box number tells them apart');
+  assert.deepEqual(twice.map((c) => c.id), [3, 9]);
+});
+
+test('the confirmation names both machines, not only the box names (issue #197)', () => {
+  const src = { id: 2, name: 'stu', user: 'stu', host: 'box-a.example.com', port: 22 };
+  const dst = { id: 7, name: 'stu', user: 'stu', host: 'box-b.example.com', port: 2222 };
+  const sl = { box_rev: 1, path: '/home/stu/dl/x' }, dl = { box_rev: 1, path: '/home/stu/in', dirs: [] };
+  for (const [mode, move] of [['new', true], ['replace', false]]) {
+    const c = V.transferConfirmation(src, sl, dst, dl, 'x', mode, move);
+    assert.match(c.lines[0], /^from stu — stu@box-a\.example\.com: \/home\/stu\/dl\/x\//);
+    assert.match(c.lines[1], /^to stu — stu@box-b\.example\.com:2222: \/home\/stu\/in/);
+    assert.match(c.lines[2], /\/home\/stu\/dl\/x on stu — stu@box-a\.example\.com /);
+  }
+});
+
+test('a transfer names the machine it was set up against (its recorded endpoint)', () => {
+  assert.equal(V.endpointIdentity('box-b.example.com:2222/stu'), 'stu@box-b.example.com:2222');
+  assert.equal(V.endpointIdentity('box-a.example.com:22/stu'), 'stu@box-a.example.com');
+  assert.equal(V.endpointIdentity('2001:db8::1:2222/stu'), 'stu@[2001:db8::1]:2222');
+  for (const bad of ['', 'box-a', 'box-a:22', 'box-a:22/', 'box-a:x/stu', undefined]) assert.equal(V.endpointIdentity(bad), '', String(bad));
+});
+
+test('history lines break at unmeasured and missing hours, never bridging them', () => {
+  const from = Date.parse('2026-11-10T00:00:00Z'), to = from + 4 * 3600e3;
+  const at = (h, v) => ({ t: new Date(from + h * 3600e3).toISOString(), v });
+  const get = (p) => p.v;
+  // hours 0,1 measured; 2 unmeasured; 3 missing altogether; 4 measured
+  const lines = V.historyLines([at(0, 0), at(1, 50), at(2, null), at(4, 100)], get, from, to, 100, 400, 100);
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0], '0.0,100.0 100.0,50.0');
+  assert.equal(lines[1], '400.0,0.0 402.0,0.0', 'a lone hour is a short level stroke');
+  // a hole in polling with values on both sides is still a gap
+  assert.equal(V.historyLines([at(0, 10), at(3, 10)], get, from, to, 100, 400, 100).length, 2);
+  // values clamp into the box
+  assert.equal(V.historyLines([at(0, 500), at(1, -5)], get, from, to, 100, 400, 100)[0], '0.0,0.0 100.0,100.0');
+  assert.deepEqual(V.historyLines([], get, from, to, 100, 400, 100), []);
+  assert.deepEqual(V.historyLines(undefined, get, from, to, 0, 400, 100), []);
+});
+
+test('history traffic is the window\'s last days of PMSS\'s series', () => {
+  const daily = Array.from({ length: 30 }, (_, i) => ({ date: `d${i}`, out_mib: 1, in_mib: 2 }));
+  const t = V.historyTraffic(daily, 7);
+  assert.equal(t.days.length, 7);
+  assert.equal(t.days[0].date, 'd23');
+  assert.equal(t.out_mib, 7);
+  assert.equal(t.in_mib, 14);
+  assert.equal(V.historyTraffic(null, 7).days.length, 0);
+});
+
+test('the open history tab reads again once its answer is five minutes old', () => {
+  const now = 1e12;
+  assert.equal(V.historyDue({ box: 1, at: now - 299e3 }, 1, now), false);
+  assert.equal(V.historyDue({ box: 1, at: now - 300e3 }, 1, now), true);
+  assert.equal(V.historyDue({ box: 1, at: now - 900e3, busy: true }, 1, now), false, 'one read at a time');
+  assert.equal(V.historyDue({ box: 2, at: now - 900e3 }, 1, now), false, 'another box\'s answer');
+  assert.equal(V.historyDue({ box: 1, err: 'x' }, 1, now), true, 'a failed read is retried');
+  assert.equal(V.historyDue(null, 1, now), false);
+});
+
+test('compare rows: unknown stays null, unlimited traffic is Infinity, prices per TB', () => {
+  const b = { id: 1, name: 'pm1', disk: { ok: true, used_bytes: 4e11, quota_bytes: 1e12, files_soft: 1000, files_used: 1200 },
+    traffic: { ok: true, limit_bytes: 5e12, out_month_bytes: 1e12 }, host_sys: { iowait: { avg60: 3.5, n60: 100 } },
+    tiers: { io_weight: 100, cpu_weight: 500, cores: 4 } };
+  const r = V.compareRow(b, { hours: 168, iowait_hours: 160, iowait_avg: 2.2, iowait_hour_max: 9, iowait_bad_hours: 0 }, 10, 'EUR');
+  assert.equal(r.free, 6e11);
+  assert.equal(r.free_pct, 60);
+  assert.equal(r.files_free, 0, 'over the file limit is none left, not negative');
+  assert.equal(r.traffic_left, 4e12);
+  assert.equal(r.io_now, 3.5);
+  assert.equal(r.io_avg, 2.2);
+  assert.equal(r.io_bad, 0, 'zero slow hours with hours recorded is a real zero');
+  assert.equal(r.hours, 160, 'counted out of the hours with an iowait reading');
+  assert.equal(r.per_tb, 10);
+  assert.equal(r.currency, 'EUR');
+
+  const u = V.compareRow({ id: 2, name: 'new', disk: { ok: false }, traffic: { ok: false }, host_sys: { iowait: { avg60: 0, n60: 0 } } }, undefined, null, 'EUR');
+  for (const k of ['free', 'free_pct', 'files_free', 'traffic_left', 'io_now', 'io_avg', 'io_worst', 'io_bad', 'io_weight', 'cpu_weight', 'monthly', 'per_tb']) {
+    assert.equal(u[k], null, `${k} unknown`);
+  }
+  assert.equal(u.currency, '');
+  assert.equal(V.compareRow({ ...b, traffic: { ok: true, limit_bytes: 0 } }, undefined, null).traffic_left, Infinity);
+  assert.equal(V.compareRow(b, { hours: 0, iowait_bad_hours: 0 }, null).io_bad, null, 'no hours recorded: unknown, not 0');
+  assert.equal(V.compareRow(b, { hours: 3, iowait_avg: null, iowait_bad_hours: 0 }, null).io_bad, null, 'hours of polls without an iowait reading: unknown, not 0 (fred on #205)');
+});
+
+test('compare rows: an offline or long-silent box keeps its readings aside and sorts as unknown (Codex on #205)', () => {
+  const now = Date.parse('2026-11-16T15:00:00Z');
+  const b = { id: 1, name: 'pm1', status: 'online', last_ok: '2026-11-16T14:59:30Z', disk: { ok: true, used_bytes: 1, quota_bytes: 1e12 },
+    traffic: { ok: true, limit_bytes: 0 }, host_sys: { iowait: { avg60: 1, n60: 10 } } };
+  const fresh = V.compareRow(b, undefined, null, '', now);
+  assert.equal(fresh.stale, false);
+  assert.equal(fresh.last, null);
+  assert.equal(fresh.free, 1e12 - 1);
+  for (const st of [{ status: 'offline' }, { status: 'degraded', last_ok: '2026-11-16T14:40:00Z' }]) {
+    const r = V.compareRow({ ...b, ...st }, { hours: 5, iowait_hours: 5, iowait_avg: 2, iowait_bad_hours: 1 }, 7, 'EUR', now);
+    assert.equal(r.stale, true, JSON.stringify(st));
+    for (const k of ['free', 'free_pct', 'files_free', 'traffic_left', 'io_now']) assert.equal(r[k], null, `${k} of a stale box`);
+    assert.equal(r.last.free, 1e12 - 1, 'the last reading is kept for display');
+    assert.equal(r.io_avg, 2, 'the history is still the history');
+    assert.equal(r.monthly, 7);
+  }
+  assert.equal(V.compareRow({ ...b, status: 'degraded', last_ok: '2026-11-16T14:55:00Z' }, undefined, null, '', now).stale, false, 'one failed poll a few minutes after the last good one is not stale yet');
+  assert.equal(V.compareRow({ ...b, status: 'pending', last_ok: '0001-01-01T00:00:00Z', disk: { ok: false } }, undefined, null, '', now).stale, false, 'never polled: unknown, not stale');
+});
+
+test('compare sort: unknown last in both directions, ties by name', () => {
+  const rows = [{ name: 'c', free: null }, { name: 'b', free: 5 }, { name: 'a', free: 5 }, { name: 'd', free: 9 }, { name: 'e', free: Infinity }];
+  assert.deepEqual(V.compareSort(rows, 'free', 'desc').map((r) => r.name), ['e', 'd', 'a', 'b', 'c']);
+  assert.deepEqual(V.compareSort(rows, 'free', 'asc').map((r) => r.name), ['a', 'b', 'd', 'e', 'c']);
+  assert.deepEqual(V.compareSort(rows, 'name', 'asc').map((r) => r.name), ['a', 'b', 'c', 'd', 'e']);
+  assert.equal(rows[0].name, 'c', 'the input is not reordered');
+});
+
+test('transfer preflight lines: figures, bounds and the server warnings', () => {
+  const fmt = (b) => `${b}B`;
+  const base = { bytes: 1234, files: 1500, dirs: 3, complete: true, seconds: 2.34, dst_known: true, dst_free_bytes: 9999, dst_free_files: 42, warnings: [] };
+  let l = V.estimateLines(base, fmt);
+  assert.equal(l[0].text, 'about 1234B in 1,500 files and 3 folders (scanned in 2.3 s)');
+  assert.equal(l[1].text, 'the destination had 9999B free in its quota and room for 42 more files at its last poll');
+  assert.deepEqual(l[2], { text: 'it should fit', kind: 'ok' });
+  assert.match(l.at(-1).text, /not a guarantee/);
+
+  l = V.estimateLines({ ...base, complete: false, incomplete: 'the scan stopped after 20 s', dst_free_files: -1 }, fmt);
+  assert.equal(l[0].text, 'at least 1234B in 1,500 files and 3 folders (the scan stopped after 20 s, so this is a lower bound)');
+  assert.equal(l[1].text, 'the destination had 9999B free in its quota at its last poll', 'no inode limit known: not mentioned');
+  assert.equal(l[2].kind, '', 'a partial count that fits is not called a fit');
+
+  l = V.estimateLines({ ...base, warnings: ['too big'] }, fmt);
+  assert.deepEqual(l.filter((x) => x.kind === 'warn'), [{ text: 'too big', kind: 'warn' }]);
+  assert.ok(!l.some((x) => x.kind === 'ok'), 'no "fits" beside a warning');
+
+  l = V.estimateLines({ ...base, dst_known: false, warnings: ['the destination\'s free space is unknown'] }, fmt);
+  assert.ok(!l.some((x) => /destination had/.test(x.text)), 'unknown room is not shown as a number');
+  assert.ok(!l.some((x) => x.kind === 'ok'));
+  assert.deepEqual(V.estimateLines(null, fmt), []);
+});
+
+test('compareSlowPct labels the counts with the threshold they were made at (fred on #207)', () => {
+  const data = { days: 7, iowait_slow_pct: 20, boxes: {} };
+  assert.deepEqual(V.compareSlowPct(data, 7, 20), { pct: 20, stale: false });
+  assert.deepEqual(V.compareSlowPct(data, 7, 50), { pct: 20, stale: true }, 'setting changed, refresh outstanding or failed: still the old answer\'s 20');
+  assert.deepEqual(V.compareSlowPct(data, 30, 50), { pct: 50, stale: false }, 'an answer for another window is not shown');
+  assert.deepEqual(V.compareSlowPct(null, 7, 50), { pct: 50, stale: false }, 'nothing loaded yet');
+  assert.deepEqual(V.compareSlowPct({ days: 7, boxes: {} }, 7, 50), { pct: 50, stale: false }, 'an answer without the field (older server)');
 });

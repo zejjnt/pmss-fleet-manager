@@ -20,7 +20,8 @@
    overview's cpu / ram meters and host-share predicates, client
    availability and per-torrent controls, add summaries, table sorting,
    the rTorrent DHT / PeX toggle wording, the box/revision a box control
-   carries and the password panel's checks and result wording. */
+   carries, the name — user@host[:port] a box is told apart by, the password panel's checks and result wording and the
+   Services table's status filter. */
 (() => {
 'use strict';
 
@@ -386,6 +387,9 @@ function newFolderError(name) {
 // folder itself, with files already there kept or replaced when they
 // differ in size or time. A copy from before 1.15.0 carries '' (new).
 function transferMode(mode) { return mode === 'keep' || mode === 'replace' ? mode : 'new'; }
+// transferStreams: how many rsyncs a copy runs at once, as the form offers
+// them (1, 2, 4 or 8); anything else is 1, today's single rsync.
+function transferStreams(n) { n = Number(n); return [2, 4, 8].includes(n) ? n : 1; }
 // transferModeLabel: how a copy's destination reads on its card ('' for a
 // new folder, the usual case).
 function transferModeLabel(v) {
@@ -401,11 +405,12 @@ function transferModeLabel(v) {
 // under, never the boxes' state at submit time: a box edited since
 // (perhaps to another machine) is refused with 409 instead of being
 // copied from or to (fred on PR 142). move asks for the source to be
-// removed after a clean copy.
+// removed after a clean copy; streams is how many rsyncs copy at once.
 function transferRequest(c) {
   const mode = transferMode(c.mode);
   return { dst_box: Number(c.dstBox), dst_rev: Number(c.dstRev) || 0, src_path: String(c.srcPath),
-    dst_path: mode === 'new' ? joinPath(c.dstParent, c.name) : String(c.dstParent), dst_mode: mode, move: c.move === true };
+    dst_path: mode === 'new' ? joinPath(c.dstParent, c.name) : String(c.dstParent), dst_mode: mode, move: c.move === true,
+    streams: transferStreams(c.streams) };
 }
 // moveError: why a move cannot start with this mode ('' when it can): a
 // kept destination file may differ from the source's, whose only copy the
@@ -419,32 +424,202 @@ function moveError(move, mode) {
 function draftAfterStart(current, started, blank) {
   return current === started ? blank : current;
 }
+// boxIdentity: the account and machine a box record names, as the operator
+// would type it for ssh: user@host, with :port unless it is 22 (an IPv6
+// address then in brackets). '' when the record carries neither.
+function boxIdentity(user, host, port) {
+  user = String(user ?? ''); host = String(host ?? '');
+  if (!user && !host) return '';
+  const p = Number(port), withPort = Number.isInteger(p) && p > 0 && p !== 22;
+  const h = withPort && host.includes(':') ? `[${host}]` : host;
+  const suffix = withPort ? ':' + p : '';
+  return `${user}@${h}${suffix}`;
+}
+// boxLabel: a box's name and the identity under it, so two boxes named
+// alike (often the same username on several machines, issue #197) still
+// read apart wherever one is chosen or confirmed.
+function boxLabel(b) {
+  const id = boxIdentity(b?.user, b?.host, b?.port), name = String(b?.name ?? '');
+  return id && id !== name ? `${name} — ${id}` : name;
+}
+// endpointIdentity: a transfer's recorded endpoint ("host:port/user", the
+// machine the job was set up against, which an edit of the box since does
+// not change) as boxIdentity reads it; '' for anything else.
+function endpointIdentity(ep) {
+  const m = /^(.+):(\d{1,5})\/([^/]+)$/.exec(String(ep ?? ''));
+  return m ? boxIdentity(m[3], m[1], m[2]) : '';
+}
+// boxChoices: the destination picker's options, one per box, labelled by
+// boxLabel; two records that would still read the same (one machine and
+// account added twice under one name) get their box number as well.
+function boxChoices(boxes) {
+  const rows = boxes.map((b) => ({ id: b.id, label: boxLabel(b) }));
+  const seen = new Map();
+  for (const r of rows) seen.set(r.label, (seen.get(r.label) || 0) + 1);
+  return rows.map((r) => (seen.get(r.label) > 1 ? { id: r.id, label: `${r.label} (box #${r.id})` } : r));
+}
 // transferConfirmation: what the confirmation step shows, from the two
 // resolved listings (source folder, destination folder), the name of the
-// new folder (mode new), the mode, and whether this is a move (the source
-// removed after a clean copy).
-function transferConfirmation(srcBox, srcList, dstBox, dstList, name, mode, move) {
+// new folder (mode new), the mode, whether this is a move (the source
+// removed after a clean copy), and the number of parallel streams.
+function transferConfirmation(srcBox, srcList, dstBox, dstList, name, mode, move, streams) {
   mode = transferMode(mode);
   move = move === true;
+  streams = transferStreams(streams);
   const dstPath = mode === 'new' ? joinPath(dstList.path, name) : dstList.path;
   const how = {
     new: 'a new folder, created for this copy',
     keep: 'an existing folder; files already there are kept, only what is missing is copied; nothing there is removed',
     replace: 'an existing folder; files that differ in size or time are replaced and the previous version is lost; files only there are kept',
   }[mode];
+  const srcName = boxLabel(srcBox), dstName = boxLabel(dstBox);
   const source = move
-    ? `Then the source is removed: once rsync reports every file delivered and checked (exit code 0), the files in ${srcList.path} on ${srcBox.name} are deleted and the folder with them. Files changed since the copy started, symlinks and special files (never copied) are left there, and so is the folder if anything stays. Any other outcome, a cancel included, leaves the source as it is.`
-    : `The source stays untouched: nothing in ${srcList.path} on ${srcBox.name} is moved, changed or deleted.`;
+    ? `Then the source is removed: once rsync reports every file delivered and checked (exit code 0), the files in ${srcList.path} on ${srcName} are deleted and the folder with them. Files changed since the copy started, symlinks and special files (never copied) are left there, and so is the folder if anything stays. Any other outcome, a cancel included, leaves the source as it is.`
+    : `The source stays untouched: nothing in ${srcList.path} on ${srcName} is moved, changed or deleted.`;
   return {
     srcBox: srcBox.id, srcRev: srcList.box_rev, srcPath: srcList.path,
-    dstBox: dstBox.id, dstRev: dstList.box_rev, dstParent: dstList.path, name, mode, move,
+    dstBox: dstBox.id, dstRev: dstList.box_rev, dstParent: dstList.path, name, mode, move, streams,
     exists: mode === 'new' && (dstList.dirs || []).includes(name),
     lines: [
-      `from ${srcBox.name}: ${srcList.path}/ (its contents)`,
-      `to ${dstBox.name}: ${dstPath}/ (${how})`,
+      `from ${srcName}: ${srcList.path}/ (its contents)`,
+      `to ${dstName}: ${dstPath}/ (${how})`,
       source,
+      ...(streams > 1 ? [`in ${streams} parallel streams: the files are split by size between ${streams} rsyncs, each with its own login; folder modification times may not match the source's.`] : []),
     ],
   };
+}
+// historyLines: the polylines of one hourly series over a window, as SVG
+// point lists in a w x h box. points are the history's hours (oldest
+// first), get reads a value (null or undefined: not measured). x follows
+// the hour's time between from and to (ms), so a gap in polling stays a
+// gap; a run is broken wherever an hour is missing or unmeasured, never
+// drawn across as if the value had held. max scales y (0 at the bottom).
+function historyLines(points, get, from, to, max, w, h) {
+  const span = Math.max(1, to - from), top = Math.max(Number(max) || 0, 1e-9);
+  const runs = [];
+  let run = [], prevT = null;
+  for (const p of points || []) {
+    const t = Date.parse(p.t), v = get(p);
+    const gap = prevT !== null && t - prevT > 3600e3;
+    if (v === null || v === undefined || !Number.isFinite(Number(v)) || gap) {
+      if (run.length) runs.push(run);
+      run = [];
+    }
+    if (v !== null && v !== undefined && Number.isFinite(Number(v))) {
+      const x = Math.min(w, Math.max(0, (t - from) / span * w));
+      const y = h - Math.min(1, Math.max(0, Number(v) / top)) * h;
+      run.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    }
+    prevT = t;
+  }
+  if (run.length) runs.push(run);
+  // A single measured hour still shows, as a short level stroke.
+  return runs.map((r) => r.length === 1 ? `${r[0]} ${(Number(r[0].split(',')[0]) + 2).toFixed(1)},${r[0].split(',')[1]}` : r.join(' '));
+}
+// historyDue: whether the history tab's answer for box id should be read
+// again at now (ms): it is the same box's, not loading, and at least five
+// minutes old (the poller writes the hours that often), or it failed.
+function historyDue(hist, id, now) {
+  if (!hist || hist.box !== id || hist.busy) return false;
+  return !hist.at || now - hist.at >= 5 * 60e3;
+}
+// historyTraffic: PMSS's daily series cut to the window's days (the last
+// `days` entries, oldest first) and its totals, in MiB.
+function historyTraffic(daily, days) {
+  const list = (Array.isArray(daily) ? daily : []).slice(-Math.max(0, days));
+  const out = list.reduce((a, d) => a + (Number(d.out_mib) || 0), 0), inn = list.reduce((a, d) => a + (Number(d.in_mib) || 0), 0);
+  return { days: list, out_mib: out, in_mib: inn };
+}
+// compareRow: one box's figures for the comparison view, each null when
+// unknown (never 0: a box that has not been measured is not a full or an
+// idle one). monthly is the box's current monthly price (null: none
+// known), currency its currency; summary is its history summary over the
+// window (undefined: none). Traffic left is the rolling 30-day upload
+// limit minus the upload so far; Infinity for an account without a limit.
+//
+// A stale box (compareStale) keeps its last readings under `last`, for
+// showing greyed with their age, but its live columns are null: an
+// unreachable box must not sort as the roomiest or quietest destination.
+function compareRow(b, summary, monthly, currency, now) {
+  const t = b?.tiers || {}, io = b?.host_sys?.iowait || {};
+  const disk = compareDisk(b?.disk), price = finiteOrNull(monthly);
+  const live = { ...disk, traffic_left: trafficLeft(b?.traffic), throttled: !!b?.traffic?.throttled,
+    io_now: Number(io.n60) > 0 ? Number(io.avg60) : null };
+  const stale = compareStale(b, now ?? Date.now());
+  const unknown = { free: null, free_pct: null, quota: disk.quota, files_free: null, traffic_left: null, throttled: false, io_now: null };
+  return {
+    id: b?.id, name: String(b?.name ?? ''), status: String(b?.status ?? ''), stale, last: stale ? live : null,
+    ...(stale ? unknown : live),
+    ...compareHistory(summary),
+    io_weight: positiveOrNull(t.io_weight), cpu_weight: positiveOrNull(t.cpu_weight), cores: positiveOrNull(t.cores),
+    monthly: price, currency: price === null ? '' : String(currency || ''),
+    per_tb: price !== null && disk.quota !== null ? price / (disk.quota / 1e12) : null,
+  };
+}
+// compareStale: the live readings no longer describe the box: it is
+// offline, or its last successful poll is more than ten minutes old (a
+// box never polled has no readings to go stale).
+function compareStale(b, now) {
+  if (b?.status === 'offline') return true;
+  const ok = Date.parse(b?.last_ok || '');
+  return Number.isFinite(ok) && ok > 86400e3 * 365 && now - ok > 10 * 60e3;
+}
+function finiteOrNull(v) { return v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Number(v); }
+function positiveOrNull(v) { return Number(v) > 0 ? Number(v) : null; }
+// compareDisk: free space, its share and the files left, from the last poll.
+function compareDisk(d) {
+  if (!d?.ok || !(Number(d.quota_bytes) > 0)) return { free: null, free_pct: null, quota: null, files_free: null };
+  const free = Math.max(0, d.quota_bytes - d.used_bytes);
+  return { free, free_pct: free / d.quota_bytes * 100, quota: Number(d.quota_bytes),
+    files_free: Number(d.files_soft) > 0 ? Math.max(0, d.files_soft - (d.files_used || 0)) : null };
+}
+// trafficLeft: the rolling 30-day upload limit minus the upload so far;
+// Infinity without a limit, null when PMSS's figures are not read yet.
+function trafficLeft(tr) {
+  if (!tr?.ok) return null;
+  if (!(Number(tr.limit_bytes) > 0)) return Infinity;
+  return Math.max(0, tr.limit_bytes - (tr.out_month_bytes || 0));
+}
+// compareHistory: the window's iowait figures; slow hours are unknown
+// (not 0) until an hour carries an iowait reading: an hour of polls
+// without one (the first after a start) proves nothing about the disks.
+function compareHistory(sm) {
+  const recorded = finiteOrNull(sm?.iowait_avg) !== null;
+  return { io_avg: finiteOrNull(sm?.iowait_avg), io_worst: finiteOrNull(sm?.iowait_hour_max),
+    io_bad: recorded ? Number(sm.iowait_bad_hours) || 0 : null, hours: recorded ? Number(sm.iowait_hours) || 0 : 0 };
+}
+// compareSort: rows ordered by key, ascending or descending, unknown
+// values (null) always last whatever the direction; ties by name.
+function compareSort(rows, key, dir) {
+  const sign = dir === 'desc' ? -1 : 1;
+  return [...rows].sort((a, b) => {
+    const x = a[key], y = b[key];
+    if (x === null || x === undefined) return y === null || y === undefined ? a.name.localeCompare(b.name) : 1;
+    if (y === null || y === undefined) return -1;
+    if (x !== y) return (x < y ? -1 : 1) * sign;
+    return a.name.localeCompare(b.name);
+  });
+}
+// estimateLines: the transfer preflight's answer as lines to show, each
+// { text, kind } with kind '', 'ok' or 'warn'. The server decides the
+// warnings; this only words the figures. fmt formats a byte count. An
+// incomplete scan is a lower bound and says so; unknown room is said, not
+// read as plenty or none. It is advice: the start never depends on it.
+function estimateLines(e, fmt) {
+  if (!e) return [];
+  const n = (x) => Number(x || 0).toLocaleString('en-US');
+  const size = `${e.complete ? 'about' : 'at least'} ${fmt(Number(e.bytes) || 0)} in ${n(e.files)} files and ${n(e.dirs)} folders`;
+  const how = e.complete ? `scanned in ${Number(e.seconds || 0).toFixed(1)} s` : `${e.incomplete || 'the scan did not finish'}, so this is a lower bound`;
+  const out = [{ text: `${size} (${how})`, kind: '' }];
+  if (e.dst_known) {
+    const files = Number(e.dst_free_files) >= 0 ? ` and room for ${n(e.dst_free_files)} more files` : '';
+    out.push({ text: `the destination had ${fmt(Number(e.dst_free_bytes) || 0)} free in its quota${files} at its last poll`, kind: '' });
+  }
+  const warnings = Array.isArray(e.warnings) ? e.warnings : [];
+  for (const w of warnings) out.push({ text: String(w), kind: 'warn' });
+  if (e.dst_known && !warnings.length) out.push({ text: e.complete ? 'it should fit' : 'what was counted fits; the rest was not measured', kind: e.complete ? 'ok' : '' });
+  out.push({ text: 'An estimate, not a guarantee: files and free space can change before and during the copy.', kind: '' });
+  return out;
 }
 // resyncLoads: what a reconnect reloads besides the box states. Events
 // missed while the stream was down are not repeated, and a finished copy
@@ -524,5 +699,49 @@ function draftAfterPassword(d, r) {
   return { ...d, t, result: r, cur: accountDone || !left ? '' : d.cur, neu: left ? d.neu : '', show: left ? d.show : false };
 }
 
-globalThis.pfmView = { genPassword, passwordProblem, passwordFormError, passwordRequest, passwordResultLines, draftAfterPassword, hostShare, ramHostShare, cpuQuotaMeter, ramLimitMeter, pctFine, clientTotals, torrentControls, rateSourceLabel, clientAvailability, clientActionable, showClient, torrentsTab, addSummary, nextSort, sortTorrents, rtDiscovery, rtDiscoveryState, rtDiscoveryHint, rtDiscoveryToast, rtDiscoveryOn, boxRef, boxPath, transferState, transferCleanupLabel, startToast, transferMeter, transferRequest, resyncLoads, homeLabel, joinPath, parentRel, newFolderError, transferConfirmation, draftAfterStart, transferMode, transferModeLabel, moveError };
+/* The settings page's Services table can leave statuses out (a cancelled
+   service stays in the feed for good). serviceStatusFilter gives the
+   toggles, one per status in the feed with its row count, Active and
+   Suspended first and the rest by name, and the rows whose status is not
+   hidden. Statuses compare trimmed and case-insensitively; the text is the
+   API's, so it is a key here and escaped where it is printed. A hidden
+   status that has left the feed stays hidden for when it returns. */
+const SVC_CURRENT = ['active', 'suspended'];
+const svcStatusKey = (status) => String(status ?? '').trim().toLowerCase();
+function serviceStatusFilter(services, hidden) {
+  const hide = new Set(hidden);
+  const by = new Map();
+  for (const sv of services) {
+    const key = svcStatusKey(sv.status);
+    const c = by.get(key) || { key, label: String(sv.status ?? '').trim() || 'no status', count: 0, hidden: hide.has(key) };
+    c.count++;
+    by.set(key, c);
+  }
+  const rank = (c) => { const i = SVC_CURRENT.indexOf(c.key); return i < 0 ? SVC_CURRENT.length : i; };
+  const statuses = [...by.values()].sort((a, b) => rank(a) - rank(b) || (a.key < b.key ? -1 : 1));
+  return { statuses, shown: services.filter((sv) => !hide.has(svcStatusKey(sv.status))) };
+}
+/* serviceStatusToggles: the toggles' markup, lit while a status is listed.
+   Nothing to choose between with a single status, unless it is the hidden
+   one: then the toggle is the only way back. */
+function serviceStatusToggles(statuses) {
+  if (statuses.length < 2 && !statuses.some((c) => c.hidden)) return '';
+  const buttons = statuses.map((c) => `<button class="${c.hidden ? '' : 'on'}" aria-pressed="${!c.hidden}" data-act="svc:status" data-status="${esc(c.key)}" title="${c.hidden ? 'hidden: click to list' : 'listed: click to hide'}">${esc(c.label)} ${c.count}</button>`);
+  return `<div class="seg" role="group" aria-label="statuses listed">${buttons.join('')}</div>`;
+}
+function toggleServiceStatus(hidden, key) {
+  return hidden.includes(key) ? hidden.filter((k) => k !== key) : [...hidden, key];
+}
+
+/* compareSlowPct: the threshold the shown slow-hour counts were made at.
+   The comparison keeps its last answer on show while a refresh is
+   outstanding or after one failed, so after a change of the setting the
+   label must come from that answer, not from the setting (fred on #207);
+   stale says the counts are not yet at the current setting. */
+function compareSlowPct(data, days, current) {
+  const counted = data?.days === days && Number(data.iowait_slow_pct) > 0 ? Number(data.iowait_slow_pct) : null;
+  return counted === null ? { pct: current, stale: false } : { pct: counted, stale: counted !== current };
+}
+
+globalThis.pfmView = { serviceStatusFilter, serviceStatusToggles, toggleServiceStatus, genPassword, passwordProblem, passwordFormError, passwordRequest, passwordResultLines, draftAfterPassword, hostShare, ramHostShare, cpuQuotaMeter, ramLimitMeter, pctFine, clientTotals, torrentControls, rateSourceLabel, clientAvailability, clientActionable, showClient, torrentsTab, addSummary, nextSort, sortTorrents, rtDiscovery, rtDiscoveryState, rtDiscoveryHint, rtDiscoveryToast, rtDiscoveryOn, boxRef, boxPath, transferState, transferCleanupLabel, startToast, transferMeter, transferRequest, resyncLoads, homeLabel, joinPath, parentRel, newFolderError, transferConfirmation, boxIdentity, boxLabel, endpointIdentity, boxChoices, draftAfterStart, transferMode, transferModeLabel, moveError, transferStreams, historyLines, historyTraffic, historyDue, compareRow, compareSort, compareSlowPct, estimateLines };
 })();

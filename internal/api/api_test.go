@@ -1035,6 +1035,26 @@ func TestSettingsDownloadURL(t *testing.T) {
 	}
 }
 
+// The slow-hour threshold defaults to 20 % and is saved within 1..100.
+func TestSettingsIOWaitSlowPct(t *testing.T) {
+	srv, _ := newTestServer(t)
+	if got := srv.m.Settings().IOWaitSlowPct; got != 20 {
+		t.Fatalf("default %d", got)
+	}
+	for body, want := range map[string]int{
+		`{"iowait_slow_pct":0}`:   400,
+		`{"iowait_slow_pct":101}`: 400,
+		`{"iowait_slow_pct":15}`:  200,
+	} {
+		if code, out := do(t, srv, "PUT", "/api/settings", body, nil); code != want {
+			t.Errorf("%s: %d %s", body, code, out)
+		}
+	}
+	if got := srv.m.Settings().IOWaitSlowPct; got != 15 {
+		t.Fatalf("stored %d", got)
+	}
+}
+
 // The pmdb upload key follows the PM API key's rules (kept on an empty
 // PUT, never echoed, cleared by its flag), and enabling the catalogue
 // without a key is refused rather than silently doing nothing.
@@ -1441,5 +1461,63 @@ func TestChangePasswordRoute(t *testing.T) {
 		if strings.Contains(body, cur) || strings.Contains(body, neu) {
 			t.Errorf("%s: the answer quotes a password: %s", name, body)
 		}
+	}
+}
+
+// The history reads the stored hours only: 7 or 30 days, anything else
+// 400, an unknown box 404.
+func TestBoxHistoryRoute(t *testing.T) {
+	srv, _ := newTestServer(t)
+	b := &store.Box{Name: "x", Host: "x.invalid", User: "u", Port: 22, Enabled: true}
+	if err := srv.m.AddBox(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+	p := fmt.Sprintf("/api/boxes/%d/history", b.ID)
+	if code, body := do(t, srv, "GET", p+"?days=7", "", nil); code != 200 || !strings.Contains(body, `"days":7`) || !strings.Contains(body, `"points":[]`) {
+		t.Errorf("7 days: %d %s", code, body)
+	}
+	for _, q := range []string{"", "?days=5", "?days=x"} {
+		if code, _ := do(t, srv, "GET", p+q, "", nil); code != 400 {
+			t.Errorf("%q: %d", q, code)
+		}
+	}
+	if code, _ := do(t, srv, "GET", "/api/boxes/9999/history?days=30", "", nil); code != 404 {
+		t.Errorf("unknown box: %d", code)
+	}
+	if code, body := do(t, srv, "GET", "/api/history/summary?days=30", "", nil); code != 200 || !strings.Contains(body, fmt.Sprintf(`"%d":{"hours":0`, b.ID)) {
+		t.Errorf("fleet summary: %d %s", code, body)
+	}
+	if code, _ := do(t, srv, "GET", "/api/history/summary?days=3", "", nil); code != 400 {
+		t.Errorf("fleet summary of 3 days: %d", code)
+	}
+}
+
+// The transfer preflight reads only, so monitor-only serves it, and like
+// the picker it names the source revision (none 400, another 409) and the
+// destination's (another 409), before any SSH.
+func TestTransferEstimateNeedsRevisions(t *testing.T) {
+	srv, _ := newTestServer(t)
+	hdr := map[string]string{"Origin": "http://dash.local:8080"}
+	b := &store.Box{Name: "x", Host: "x.invalid", User: "u", Port: 22, Enabled: true}
+	d := &store.Box{Name: "y", Host: "y.invalid", User: "u", Port: 22, Enabled: true}
+	for _, x := range []*store.Box{b, d} {
+		if err := srv.m.AddBox(context.Background(), x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := fmt.Sprintf("/api/boxes/%d/transfers/estimate", b.ID)
+	body := fmt.Sprintf(`{"path":"dl","dst_box":%d,"dst_rev":0}`, d.ID)
+	srv.SetMonitorOnly(true)
+	if code, out := do(t, srv, "POST", p, body, hdr); code != 400 || !strings.Contains(out, "rev") {
+		t.Errorf("without rev: %d %s", code, out)
+	}
+	if code, out := do(t, srv, "POST", p+"?rev=99", body, hdr); code != 409 {
+		t.Errorf("stale rev: %d %s", code, out)
+	}
+	if code, out := do(t, srv, "POST", p+"?rev=0", fmt.Sprintf(`{"path":"dl","dst_box":%d,"dst_rev":7}`, d.ID), hdr); code == 403 || code == 200 {
+		t.Errorf("stale destination: %d %s", code, out)
+	}
+	if code, out := do(t, srv, "POST", p+"?rev=0", `{"path":"dl","bogus":1}`, hdr); code != 400 {
+		t.Errorf("unknown field: %d %s", code, out)
 	}
 }

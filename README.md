@@ -34,12 +34,41 @@ filter and per-torrent stop / start / remove controls. Every column
 sorts on a click of its heading (again to reverse, a third time for the
 default order); the choice is remembered per table in the browser.
 
+**Compare.** Every enabled box in one table, to help decide where to put
+something: free space (and the share of the quota), files left under the
+file limit, upload left in the rolling 30 days, the host's iowait over the
+last hour and over the last 7 or 30 days of history (with its worst hour
+and the slow hours, those that averaged over the threshold in Settings,
+20 % by default), the plan's I/O and CPU priority,
+the monthly price and the price per TB of quota. Click a heading to sort;
+unknown values always go last. Each row shows the box's status; a box
+that is offline, or whose last successful poll is more than ten minutes
+old, keeps its last free space, traffic and iowait on show, greyed and
+with their age, but they sort as unknown, so an unreachable box never
+looks like the roomiest destination. Nothing is ranked, scored or chosen
+for you, and nothing is moved.
+
 **Per box.**
 
 - Overview: disk, upload with limit/bonus/throttle state, bandwidth, CPU/RAM
   (your slice against its quota and as a share of the whole host), client,
   incoming connectivity and listen port, autostart status, plan and billing.
 - Traffic: daily upload/download bars for the rolling 30 days PMSS tracks.
+- History: the last 7 or 30 days, hour by hour, to tell a box that is
+  always slow from one having a bad hour: disk used against the quota,
+  the host's iowait (each hour's mean and its worst poll) and cpu busy,
+  with the window's disk growth, average iowait, worst hour and the number
+  of slow hours (hours whose mean iowait was over the threshold set under
+  Settings → polling & alerts, 20 % by default; 10 to 50 % can be picked,
+  and the counts follow a change at once since they are worked out from
+  the stored hours), next to PMSS's daily traffic for the same
+  days. The hours come from the dashboard's own polls (summed per UTC
+  hour, written every five minutes, kept 31 days in the database), so an
+  hour the dashboard was not running stays empty rather than being drawn
+  across, and a restart loses at most the last five minutes. Hours
+  measured under another endpoint or host key (a record edited to point
+  elsewhere) are not shown. Traffic needs no store of its own: PMSS keeps
+  the daily series for 30 days.
 - Host: the shared machine's cpu (busy, iowait, steal), memory and `/home`,
   and PMSS's own 24-hour "node vs. you" statistics (15 min / 1 h / 24 h
   averages and a trend, computed as its panel computes them).
@@ -135,7 +164,10 @@ on demand. Manual plan and renewal values on a box take precedence, and a
 typed renewal date does not follow the next billing cycle. Only Active and Suspended
 services count towards costs and renewal alerts; any other status (Cancelled,
 Terminated, Pending, Fraud, Completed) stays listed but counts towards
-neither.
+neither. The Services table in settings has a toggle per status in the feed:
+switch one off (Cancelled, say) and its rows are left out of the table. That
+is a view choice remembered by the browser; costs, alerts and box matching
+are unaffected.
 
 **Plan I/O and CPU priority.** Every Pulsed Media plan has an I/O priority
 and a CPU priority, weights on systemd's scale (Archive below 100, Standard
@@ -333,6 +365,73 @@ openssl rand -base64 32 > /etc/pmss-fleet-manager.secret && chmod 600 /etc/pmss-
   `pmss1:`. The SSH key files a box points at are not touched: they are
   yours to protect, and the agent keeps them out of reach altogether.
 
+### Backing up the dashboard
+
+The dashboard's own state is one SQLite file, `pmss-fleet-manager.db` in
+the data directory: the boxes and their credentials, pinned host keys,
+settings, alerts and the transfer history. A backup of it is a backup of
+the dashboard's configuration, **not of anything on your boxes**.
+
+```sh
+./pmss-fleet-manager backup -data /var/lib/pmss-fleet-manager -out ~/fleet-$(date +%F).db
+```
+
+- **Take it while the dashboard runs**, no stop needed. The command copies
+  one consistent moment of the database and its write-ahead log into a
+  single file, owner-only (0600), with no free pages, so nothing deleted
+  earlier comes along. It refuses a target that already exists, then
+  checks the copy and prints what it holds: the number of boxes and
+  whether the credentials in it are encrypted. `-out -` writes it to
+  standard output, for a container where the command cannot see your
+  paths. Your shell then creates the file, with its umask, so set an
+  owner-only one for it:
+  `(umask 077; docker exec pmss-fleet-manager /pmss-fleet-manager backup -out - > fleet.db)`.
+- **The secret is not in the backup.** With credential encryption on
+  (*Encrypting stored credentials*), the passwords, WebUI passwords and API
+  key in the file are ciphertext, and restoring needs the same secret. Keep
+  the secret apart from the backups (a password manager, not the same
+  folder, archive or share), and keep a copy of it: a backup without its
+  secret restores everything except the credentials. Without encryption
+  the file holds every credential in plain text, so treat it as you would
+  the passwords themselves.
+- **SSH key files are not in it either.** A box set to a key path, or the
+  `-ssh-key` default, refers to a file outside the database: back those up
+  your own way.
+
+To restore, stop the dashboard and run:
+
+```sh
+./pmss-fleet-manager restore -data /var/lib/pmss-fleet-manager -secret-file ~/.config/pmss-fleet-manager/secret -in ~/fleet-2026-11-16.db
+```
+
+- **It refuses while a dashboard runs on that data directory.** From 1.22
+  the server holds a lock on the directory (`pmss-fleet-manager.lock`) and
+  restore takes the same lock; an older server holds none, so stop it
+  first. The lock also stops a second server from starting on the same
+  directory.
+- **It checks before it replaces anything:** that the file is an intact
+  database of this dashboard (not one still in use, with a write-ahead log
+  beside it), and that the dashboard would start with it and the
+  configured secret (`-secret-file`, or `PMSS_SECRET` / `PMSS_SECRET_FILE`
+  as for the server). A wrong or missing secret is refused with the
+  database untouched. If the secret is truly lost, `-skip-secret-check`
+  restores anyway, and the first start then needs
+  `-forget-encrypted-credentials` (the forms ask for the passwords again).
+  A plain-text backup restored with a secret configured is encrypted on
+  the spot.
+- **The database it replaces is kept** beside it as
+  `pmss-fleet-manager.db.before-restore-<UTC time>`, so a restore is
+  undone by restoring that file. Delete it when you no longer need it: it
+  holds the credentials too.
+- In a container, stop the dashboard's container and run the restore as a
+  one-off on the same data volume (`pmss-data` in the example below; use
+  yours) with the same secret and, if you set one, the same `--user`, so
+  the files keep their owner. `-in -` reads the backup from standard
+  input, so the container needs neither a mount of the file nor
+  permission to read it:
+  `docker run --rm -i -v pmss-data:/data -e PMSS_SECRET_FILE=/run/secrets/credkey -v /path/to/secret:/run/secrets/credkey:ro ghcr.io/alteredparadox/pmss-fleet-manager:latest restore -in - < fleet.db`,
+  then start the dashboard's container again.
+
 ### Running in a container
 
 Each release also publishes a multi-arch image (linux amd64 and arm64) built
@@ -458,10 +557,14 @@ and starting at boot were not exercised. CI tests the image with Docker.
   the database it protects, which *Encrypting stored credentials* says to
   avoid: back up the volume on its own and keep the secret in a password
   manager.
-- **Backup and restore.** Stop the service first: the database runs in
-  SQLite's WAL mode, and an archive taken while it writes can catch the
-  database and its write-ahead log at different moments. A clean stop
-  folds the log into the database, so the archive is that one file.
+- **Backup and restore.** `(umask 077; podman exec pmss-fleet-manager /pmss-fleet-manager backup -out - > fleet.db)`
+  takes a consistent copy while it runs, owner-only (see *Backing up the
+  dashboard*).
+  To archive the whole volume instead, stop the service first: the
+  database runs in SQLite's WAL mode, and an archive taken while it writes
+  can catch the database and its write-ahead log at different moments. A
+  clean stop folds the log into the database, so the archive is that one
+  file.
 
   ```sh
   systemctl --user stop pmss-fleet-manager
@@ -518,7 +621,7 @@ A complete unit, `~/.config/containers/systemd/pmss-fleet-manager.container`:
 Description=PMSS Fleet Manager
 
 [Container]
-Image=ghcr.io/alteredparadox/pmss-fleet-manager:1.19
+Image=ghcr.io/alteredparadox/pmss-fleet-manager:1.22
 ContainerName=pmss-fleet-manager
 PublishPort=127.0.0.1:8080:8080
 Volume=pmss-fleet-data:/data
@@ -800,7 +903,9 @@ logins that were replaced, and a warning if one could not be.
 The transfers tab copies, or moves, one directory from this box to another
 box. Pick
 the folder to copy with *browse* (or type its path), choose the
-destination box, browse to an existing folder there (or type it), and say
+destination box (listed as *name — user@host*, with *:port* when it is not
+22, so boxes with the same name stay apart; the confirmation and the job
+card name both machines the same way), browse to an existing folder there (or type it), and say
 where the copy goes: into a **new folder** inside it, which you name and
 which must not exist yet; or **straight into that folder**, either
 **keeping** the files already there (only what is missing is copied) or
@@ -816,6 +921,42 @@ sets the copy up, starts it and reads its status. Ticking *move* removes
 the source afterwards (see *Moving*, below). There is no sync, no
 `--delete`, no queue and no retries.
 
+**Size check.** The confirmation step has an optional *estimate size*
+button. It counts the source folder on its box (regular files by size,
+and folders; symlinks and special files are not copied, so they are not
+counted) with `find` at idle I/O and lowest CPU priority, stopping after
+20 seconds, one scan per box at a time. It then compares the total with
+the room in the destination's quota at its last poll (quota minus used,
+and the file limit where the box reports one), and warns when the copy
+looks too big, or would leave less than a tenth of that room. A scan cut
+short (a large tree, an unreadable folder) shows *at least* what it
+counted. Into an existing folder the files already there are not taken
+into account, so the copy may need less. It is a warning, never a gate:
+the copy starts the same way whatever it says, and files and free space
+can change between the check and the copy. File sizes are what is
+counted; on the destination, very many small files take somewhat more
+than their sizes add up to, and a sparse file (a torrent client's
+preallocated download, say) takes its full size there, which can make a
+folder count for more than the source's own quota shows used.
+
+*Parallel streams* (1, 2, 4 or 8; 1 by default) splits the work between
+that many rsyncs running at once: the source's files are listed once and
+dealt out by size, each to the stream with the fewest bytes so far, and
+every stream logs in with the same job key at the start. One connection
+is limited by the CPU it spends on encryption, so several can be faster
+when the boxes' disks keep up (between two boxes, one rsync managed
+108 MB/s and four 227 MB/s on cached data; the same disks read uncached
+data at 14 MB/s, where streams would not help). What one rsync does not
+do the same way: a single large file still goes in one stream; folder
+modification times may not match the source's (other streams keep writing
+into a folder after its time is set); a read-only folder arrives writable
+by its owner (for the same reason; files keep their modes); and each
+stream is one more login,
+SSH connection and rrsync process on both boxes. A source that cannot be
+listed whole (an unreadable folder in it) is not copied at all. The
+job's exit code is 0 only if every stream's is, otherwise the gravest
+one, and a move removes its source only after a 0.
+
 How it is authenticated, per copy:
 
 1. The source box generates a fresh ed25519 key in
@@ -828,8 +969,11 @@ How it is authenticated, per copy:
    directory, cannot read anything and cannot use rsync's delete options;
    symlinks it sends are munged on arrival, so even a source that turned
    hostile (it holds the key) cannot use one to write outside the
-   directory; no new login with it after 30 minutes (rsync connects once,
-   so a long copy is not cut off).
+   directory; no new login with it after 30 minutes (each rsync connects
+   once, at the start, so a long copy is not cut off). A copy in parallel
+   streams adds `-no-lock`: rrsync otherwise lets one session at a time
+   into its directory, and that lock confines nothing (rrsync checks
+   every path either way).
    The file is edited under a lock by copy-and-rename; no other line is
    touched, and removal puts it back byte for byte (including `~/.ssh` and
    the file themselves if the copy created them).
@@ -837,7 +981,11 @@ How it is authenticated, per copy:
    the dashboard has pinned for it, written into the job's own
    `known_hosts` (an RSA pin is negotiated with SHA-2 signatures): no trust
    on first use on the box, no agent, no forwarding of the dashboard's
-   credentials.
+   credentials. When the source's CPU has AES instructions, the
+   connection prefers AES-GCM to OpenSSH's default ChaCha20, which
+   needs about twice the CPU per byte (between two boxes, one rsync went
+   from 108 to 131 MB/s); a destination that offers neither gets the
+   default choice.
 
 Prerequisites: `rsync`, `rrsync` (Debian's rsync 3.2.4 or later ships it as
 `/usr/bin/rrsync`) and OpenSSH 7.7 or later on the destination, and sshd
@@ -1252,7 +1400,7 @@ every PR and `make license-headers` stamps any new file.
 
 ## Status
 
-1.19.0 is the current release. The code was written against five real Pulsed
+1.22.1 is the current release. The code was written against five real Pulsed
 Media boxes (KVM, Dragon-R, Mesitorvi N100, M1000) running PMSS with
 qBittorrent 5.2.x and 5.3.x and reviewed as described under *Security and hardening*.
 Other setups should work but have not been tried. Issues and pull requests
@@ -1263,6 +1411,101 @@ checksums, and a matching container image on GHCR.
 
 Newest first; each release's full notes are on the
 [releases page](https://github.com/AlteredParadox/pmss-fleet-manager/releases).
+
+**1.22.1**
+
+- **Slow-hour threshold in Settings.** The history tab and the compare
+  page count an hour as slow when its mean host iowait is over 20 % by
+  default (it was a fixed 10 %); *Settings → polling & alerts → slow hour*
+  offers 10 to 50 %. The counts are worked out from the stored hours, so
+  a change applies to the whole window at once, and both views label the
+  count with the threshold it was made at. The history tab's slow-hour
+  tile now counts out of the hours with an iowait reading, as the compare
+  page does. (#207)
+
+**1.22.0**
+
+- **Backup and restore commands.** `pmss-fleet-manager backup -out FILE`
+  takes a consistent copy of the dashboard's database while it runs
+  (`-out -` for stdout, e.g. through `docker exec`); `restore -in FILE`
+  replaces it while the dashboard is stopped. Restore first checks that
+  the file is an intact database the dashboard would start with under the
+  configured secret, and keeps the database it replaces beside it. The
+  credential secret is not in a backup: keep it apart. The server now
+  holds a lock on its data directory, so a restore cannot run under it
+  and a second server cannot share the directory. See *Backing up the
+  dashboard*. (#202)
+- **Size check before a transfer.** The confirmation step has an optional
+  *estimate size* button: the source folder is counted on its box (at low
+  priority, up to 20 seconds) and compared with the destination's free
+  quota and file limit at its last poll. It warns; it never stops a copy.
+  (#203)
+- **History tab.** Each box shows the last 7 or 30 days hour by hour: disk
+  used against quota, the host's iowait (hourly mean and worst poll) and
+  CPU busy, with the window's disk growth, average iowait, worst hour and
+  hours over 10 %, next to PMSS's daily traffic. The hours come from the
+  dashboard's own polls and are kept 31 days, so the history starts with
+  this release. (#204)
+- **Compare page.** Every box side by side: free space, files left,
+  upload left in the rolling 30 days, host iowait over the last hour and
+  the history window, I/O and CPU priority, price per month and per TB.
+  Every column sorts, unknown values go last, and a box that is offline
+  or has not answered for ten minutes shows its last readings greyed and
+  sorts them as unknown. Nothing is ranked or chosen for you. (#205)
+
+**1.21.0**
+
+- **Follows recent PMSS changes** (from a check of PMSS upstream,
+  2026-10-20 → 2026-11-15). (#198)
+  - Bonus traffic: the effective upload limit is now limit + bonus, as
+    PMSS enforces it since its ADR 0213; the bonus is no longer capped at
+    the base limit.
+  - Disk usage on Docker accounts: PMSS's `~/.quota` now also counts
+    files the account's rootless containers own (its ADR 0285). The live
+    quota command still supplies the limits; usage and inode counts come
+    from a fresh snapshot when it shows more (source "live quota limits ·
+    usage from ~/.quota").
+  - qBittorrent config: PMSS now keeps the WebUI settings in both
+    `[Preferences]` and `[WebUI]`. The section read is chosen as PMSS
+    does (`[Preferences]` below 5.3, `[WebUI]` from `MigrationVersion`
+    11), preferring the running client's reported build while the same
+    process can be identified, with the installed build as fallback.
+- **Transfers tell boxes apart.** The destination picker, the selected
+  destination, the folder browser, the confirmation and the job cards
+  show each box as *name — user@host* (with *:port* when it is not 22),
+  so several boxes named after the same username no longer read alike.
+  (#197, #199, #200)
+
+**1.20.0**
+
+- **Parallel streams for box-to-box copies and moves.** The copy form has
+  a *parallel streams* choice (1, 2, 4 or 8; 1 by default, as before):
+  the source's files are split by size between that many rsyncs running
+  at once. One SSH connection is limited by the CPU it spends on
+  encryption, so several can be faster when the disks keep up; a single
+  large file still goes in one stream, folder modification times may not
+  match the source's, and a read-only folder arrives writable by its
+  owner. A move still removes its source only after every stream exited 0.
+  Multi-stream key lines add rrsync's `-no-lock`. (#195)
+- **Faster encryption for copies.** When the source's CPU has AES
+  instructions, the copy's SSH connection prefers AES-GCM to OpenSSH's
+  default ChaCha20 (one rsync between two boxes: 108 → 131 MB/s). (#194)
+
+**1.19.2**
+
+- Dependency updates only: modernc.org/sqlite 1.62.0 (#187) with the
+  third-party notices regenerated to match (#192), and the release
+  workflow's docker/login-action 4.8.0 (#188). No behaviour changes.
+
+**1.19.1**
+
+- **Hide service statuses in the Services table.** The Services table on
+  the settings page has a toggle per status in the Pulsed Media feed, each
+  with its row count. Switch one off (Cancelled, say) and its rows are left
+  out; the count then reads "4 of 6 services". The choice is remembered by
+  the browser. It only chooses the rows listed: costs, renewal alerts and
+  box matching are unchanged. (#186, #189)
+- Go 1.27.4, for GO-2026-6859 in `net/http`. (#190)
 
 **1.19.0**
 

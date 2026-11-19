@@ -44,11 +44,17 @@ const S = {
   add: { mode: 'add', step: 1, form: null, errors: {}, detect: null, busy: false, editId: null },
   settingsDraft: null, settingsTouched: {},
   transfers: null, // box-to-box copies from /api/transfers, loaded on a box's transfers tab
+  cmp: { days: 7, data: null, busy: false, err: '', sort: { key: 'free', dir: 'desc' } }, // the comparison view
+  hist: null, // the history tab's last answer: { box, days, data, busy, err, at }
   xferDraft: null, // the "copy to another box" form of the open box (see blankXferDraft)
   xferFocus: null, // a transfer just started: its card is scrolled to and highlighted once
   pw: null, // the open "change password" panel of a box (see blankPw); dropped on leaving the box
   torSort: loadTorSort(), // column sort per torrent table ('qbt', 'rtorrent', 'all'): { key, dir } or null for the default order
+  svcHidden: loadSvcHidden(), // service statuses (lower case) left out of the settings page's Services table
 };
+// The Services table's hidden statuses, kept the way the torrent sort is.
+function loadSvcHidden() { try { const v = JSON.parse(window.localStorage.getItem('pfm.svcHidden') || '[]'); return Array.isArray(v) ? v.filter((k) => typeof k === 'string') : []; } catch { return []; } }
+function saveSvcHidden() { try { window.localStorage.setItem('pfm.svcHidden', JSON.stringify(S.svcHidden)); } catch { /* storage unavailable: this tab only */ } }
 // The torrent tables' sort is a per-browser convenience: kept in
 // localStorage when it is available, per tab otherwise.
 function loadTorSort() { try { const v = JSON.parse(window.localStorage.getItem('pfm.torSort') || '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; } }
@@ -201,7 +207,8 @@ function route() {
   const h = location.hash.replace(/^#\/?/, '');
   const parts = h.split('/').filter(Boolean);
   const view = parts[0] || 'fleet';
-  S.view = ['fleet', 'torrents', 'box', 'add', 'alerts', 'settings', 'edit'].includes(view) ? view : 'fleet';
+  S.view = ['fleet', 'torrents', 'compare', 'box', 'add', 'alerts', 'settings', 'edit'].includes(view) ? view : 'fleet';
+  if (S.view === 'compare') void loadCompare();
   if (S.view === 'box') {
     S.selId = Number(parts[1]) || null;
     S.tab = parts[2] || 'overview';
@@ -209,6 +216,7 @@ function route() {
     void loadDetail(S.selId);
     if (S.tab === 'logs') rescanLogsIfStale(); // a direct or reloaded #/box/<id>/logs never passes the tab click
     if (S.tab === 'transfers') void loadTransfers();
+    if (S.tab === 'history') void loadHistory(S.selId);
   } else if (S.view === 'edit') {
     S.selId = Number(parts[1]) || null;
     void startEdit(S.selId);
@@ -412,9 +420,17 @@ function connectEvents() {
     pfmRevisions.acceptAlerts(S, e.alerts_unacked, e.alerts_rev || 0);
     if (!pfmRevisions.applyState(S, e)) { renderSide(); return; } // stale: a snapshot or a later event already covered it
     recomputeTotals();
-    if (S.view === 'box' && S.selId === e.box_id) void loadDetail(e.box_id);
+    if (S.view === 'box' && S.selId === e.box_id) {
+      void loadDetail(e.box_id);
+      // The history is written every five minutes: an open tab reads it again once it is that old.
+      if (S.tab === 'history' && pfmView.historyDue(S.hist, e.box_id, Date.now())) void loadHistory(e.box_id);
+    }
     else if (S.view === 'torrents') loadTorrentsSoon();
-    else if (S.view === 'fleet') renderSoon(); else renderSide();
+    else if (S.view === 'fleet') renderSoon();
+    else if (S.view === 'compare') {
+      renderSoon(); // free space, traffic and the last hour's iowait are the live state's
+      if (!S.cmp.busy && (!S.cmp.at || Date.now() - S.cmp.at >= 5 * 60e3)) void loadCompare(); // the history, as often as it is written
+    } else renderSide();
   });
   es.addEventListener('removed', (ev) => {
     const e = JSON.parse(ev.data);
@@ -431,7 +447,12 @@ function connectEvents() {
     // Saved from another tab: refresh our copy. On the settings form, fields
     // the user has not touched follow the new values so a later save here
     // does not revert them; touched fields and the theme preview stay.
+    const slowWas = slowPct();
     void loadState().then(() => {
+      if (slowPct() !== slowWas) { // the slow hours are counted on the server: fetch them again
+        if (S.view === 'compare') void loadCompare();
+        if (S.view === 'box' && S.tab === 'history' && S.selId) void loadHistory(S.selId);
+      }
       if (S.view !== 'settings') { render(); return; }
       for (const k of Object.keys(S.settings)) if (!S.settingsTouched[k] && !SECRET_SETTINGS.has(k)) S.settingsDraft[k] = S.settings[k];
       applyTheme(S.settingsDraft.theme);
@@ -502,6 +523,7 @@ function renderSide() {
     <div class="brand"><div class="led"></div><div class="name">FLEET<span>.ctl</span></div></div>
     <button class="nav ${navActive('fleet')}" data-go="/fleet"><span>fleet</span></button>
     <button class="nav ${navActive('torrents')}" data-go="/torrents"><span>torrents</span></button>
+    <button class="nav ${navActive('compare')}" data-go="/compare"><span>compare</span></button>
     <button class="nav ${navActive('add')}" data-go="/add"><span>add box</span></button>
     <button class="nav ${navActive('alerts')}" data-go="/alerts"><span>alerts</span>${S.unacked ? `<span class="badge">${S.unacked}</span>` : ''}</button>
     <button class="nav ${navActive('settings')}" data-go="/settings"><span>settings</span></button>
@@ -530,6 +552,7 @@ function renderMain() {
   switch (S.view) {
     case 'box': m.innerHTML = viewBox(); break;
     case 'torrents': m.innerHTML = viewTorrents(); break;
+    case 'compare': m.innerHTML = viewCompare(); break;
     case 'add': case 'edit': m.innerHTML = viewAdd(); break;
     case 'alerts': m.innerHTML = viewAlerts(); break;
     case 'settings': m.innerHTML = viewSettings(); break;
@@ -597,6 +620,8 @@ function viewFleet() {
     ${body}`;
 }
 const CARD_SIZES = [[280, 'S'], [340, 'M'], [420, 'L'], [520, 'XL']];
+// slowPct: the hourly iowait mean above which an hour counts as slow.
+function slowPct() { return Number(S.settings.iowait_slow_pct) || 20; }
 function cardMin() { return Number(S.settings.card_min_px) || 340; }
 function trafficLabel(b) {
   const tr = b.traffic;
@@ -691,12 +716,13 @@ function viewBox() {
   const tabs = [['overview', 'overview'], ['traffic', 'traffic']];
   if (pfmView.torrentsTab(b)) tabs.push(['torrents', 'torrents']); // the stopped-on-purpose note and a removal notice live there too
   if (b.docker.enabled || b.docker.socket_up) tabs.push(['containers', 'containers']);
-  tabs.push(['services', 'services'], ['logs', 'logs'], ['storage', 'storage'], ['transfers', 'transfers'], ['host', 'host']);
+  tabs.push(['history', 'history'], ['services', 'services'], ['logs', 'logs'], ['storage', 'storage'], ['transfers', 'transfers'], ['host', 'host']);
   if (!tabs.some(([k]) => k === S.tab)) S.tab = 'overview';
   const renewDays = daysUntil(renewalOf(b));
   let body = '';
   switch (S.tab) {
     case 'traffic': body = tabTraffic(b); break;
+    case 'history': body = tabHistory(b); break;
     case 'torrents': body = tabTorrents(b); break;
     case 'containers': body = tabContainers(b); break;
     case 'services': body = tabServices(b); break;
@@ -994,6 +1020,143 @@ function tabTraffic(b) {
       <div><div class="tile-label">limit</div><div class="v">${tr.limit_bytes > 0 ? fmtBytes(tr.limit_bytes, 1) : 'unlimited'}${tr.bonus_bytes ? `<div class="hint">${fmtBytes(tr.base_limit_bytes, 0)} base + ${fmtBytes(tr.bonus_bytes, 0)} bonus</div>` : ''}</div></div>
     </div>
     <div class="hint" style="margin-top:12px">PMSS counts a rolling 30-day window, not a billing cycle. Upload is what counts toward the limit.</div>
+  </div>`;
+}
+/* ----- compare: the boxes side by side, to decide where something goes ----- */
+let cmpSeq = 0;
+async function loadCompare(days) {
+  days = days || S.cmp.days;
+  const seq = ++cmpSeq;
+  S.cmp = { ...S.cmp, days, busy: true, err: '', data: S.cmp.days === days ? S.cmp.data : null };
+  render();
+  try {
+    const d = await api('GET', `${BASE}/api/history/summary?days=${days}`);
+    if (seq !== cmpSeq) return;
+    S.cmp = { ...S.cmp, data: d, busy: false, at: Date.now() };
+  } catch (e) {
+    if (seq !== cmpSeq) return;
+    S.cmp = { ...S.cmp, busy: false, err: e.message };
+  }
+  render();
+}
+// Columns where the smaller value is the better one sort ascending first.
+const CMP_ASC = new Set(['name', 'io_now', 'io_avg', 'io_worst', 'io_bad', 'monthly', 'per_tb']);
+function viewCompare() {
+  const C = S.cmp, days = C.days, sums = C.data?.days === days ? C.data.boxes || {} : {};
+  const slow = pfmView.compareSlowPct(C.data, days, slowPct());
+  const boxes = S.boxes.filter((b) => b.status !== 'disabled');
+  const rows = pfmView.compareSort(boxes.map((b) => {
+    const sv = serviceActive(b.service) ? b.service : null;
+    return pfmView.compareRow(b, sums[b.id], sv ? sv.monthly : null, sv?.currency, Date.now());
+  }), C.sort.key, C.sort.dir);
+  const dash = '<span class="muted">—</span>';
+  const pct = (v) => v === null ? dash : fmtPctFine(v);
+  const th = (key, label, tip) => `<th><button class="link" data-act="cmp:sort" data-key="${key}" title="${esc(tip)}">${label}${C.sort.key === key ? (C.sort.dir === 'desc' ? ' ↓' : ' ↑') : ''}</button></th>`;
+  const seg = `<div class="seg" role="group" aria-label="history window">${[7, 30].map((n) => `<button class="${days === n ? 'on' : ''}" aria-pressed="${days === n}" data-act="cmp:days" data-days="${n}">${n} days</button>`).join('')}</div>`;
+  const body = rows.map((r) => {
+    const b = boxById(r.id);
+    const id = pfmView.boxIdentity(b?.user, b?.host, b?.port);
+    // A stale row shows its last readings greyed, with their age; they sort as unknown.
+    const L = r.stale ? r.last : r, old = (html) => r.stale && html !== dash ? `<span class="muted" title="last read ${esc(fmtAgo(b?.last_ok))}, the box is not answering">${html}</span>` : html;
+    const tl = L.traffic_left === null ? dash : L.traffic_left === Infinity ? 'unlimited' : fmtBytes(L.traffic_left, 1);
+    const state = r.stale ? `<div class="note bad">${esc(statusLabel(r.status) || 'not answering')} · readings from ${esc(fmtAgo(b?.last_ok))}</div>`
+      : r.status !== 'online' ? `<div class="note warn">${esc(statusLabel(r.status))}</div>` : '';
+    return `<tr>
+      <td><span class="led ${esc(r.status)}" title="${esc(statusLabel(r.status))}${b?.status_reason ? ' — ' + esc(b.status_reason) : ''}"></span> <button class="link" data-go="/box/${r.id}/history">${esc(r.name)}</button><div class="note">${esc(id)}</div>${state}</td>
+      <td class="num">${old(L.free === null ? dash : fmtBytes(L.free, 1))}${L.free_pct === null ? '' : `<div class="note">${fmtPctFine(L.free_pct)} of ${fmtBytes(L.quota, 1)}</div>`}</td>
+      <td class="num">${old(L.files_free === null ? dash : L.files_free.toLocaleString('en-US'))}</td>
+      <td class="num">${old(tl)}${L.throttled ? '<div class="note warn">throttled</div>' : ''}</td>
+      <td class="num">${old(pct(L.io_now))}</td>
+      <td class="num">${pct(r.io_avg)}${r.io_worst === null ? '' : `<div class="note">worst hour ${fmtPctFine(r.io_worst)}</div>`}</td>
+      <td class="num">${r.io_bad === null ? dash : `${r.io_bad} <span class="muted">/ ${r.hours} h</span>`}</td>
+      <td class="num">${r.io_weight ?? dash}</td>
+      <td class="num">${r.cpu_weight ?? dash}${r.cores ? `<div class="note">${r.cores} cores</div>` : ''}</td>
+      <td class="num">${r.monthly === null ? dash : fmtMoney(r.monthly, r.currency)}</td>
+      <td class="num">${r.per_tb === null ? dash : fmtMoney(r.per_tb, r.currency)}</td>
+    </tr>`;
+  }).join('');
+  return `<div class="chart"><div class="chart-head"><div><div class="tile-label">compare boxes</div>
+      <div class="note">the figures side by side to help decide where to put something; nothing is ranked or chosen for you. Click a heading to sort; unknown values go last. Free space and traffic are from the last poll; a box that is offline or has not answered for ten minutes shows its last readings greyed, and they sort as unknown. Iowait is the host's, the last hour and over the window from this dashboard's history.</div></div>${seg}</div>
+    ${C.err ? `<div class="meta"><span class="bad">history: ${esc(C.err)}</span></div>` : ''}
+    ${!rows.length ? '<div class="empty">no boxes yet</div>' : `<div class="lvwrap"><table class="cmptable"><thead><tr>
+      ${th('name', 'box', 'name')}
+      ${th('free', 'free space', 'quota minus used, at the last poll')}
+      ${th('files_free', 'files left', 'the file (inode) limit minus files used, where the box reports one')}
+      ${th('traffic_left', 'traffic left', 'the upload limit of the rolling 30 days minus what was uploaded in them')}
+      ${th('io_now', 'iowait 1 h', 'the host\'s iowait over this dashboard\'s polls of the last hour')}
+      ${th('io_avg', `iowait ${days} d`, `mean host iowait over the last ${days} days of hourly history`)}
+      ${th('io_bad', `slow hours (over ${slow.pct} %)`, `hours in the last ${days} days that averaged over ${slow.pct} % iowait, of the hours with an iowait reading (the threshold is in Settings)${slow.stale ? `; counted before the threshold became ${slowPct()} %, not yet refreshed` : ''}`)}
+      ${th('io_weight', 'I/O prio', 'the plan\'s I/O priority weight (higher gets more of the disks when they are busy)')}
+      ${th('cpu_weight', 'CPU prio', 'the plan\'s CPU priority weight')}
+      ${th('monthly', 'per month', 'the matched service\'s monthly price (Pulsed Media API)')}
+      ${th('per_tb', 'per TB', 'monthly price per TB of quota')}
+    </tr></thead><tbody>${body}</tbody></table></div>`}
+    ${C.busy && !C.data ? '<div class="note pulse">loading history…</div>' : ''}
+  </div>`;
+}
+/* ----- history: hourly disk, iowait and cpu for 7 or 30 days ----- */
+let histSeq = 0;
+async function loadHistory(id, days) {
+  days = days || (S.hist?.box === id ? S.hist.days : 7);
+  const seq = ++histSeq;
+  S.hist = { ...(S.hist?.box === id && S.hist.days === days ? S.hist : { data: null }), box: id, days, busy: true, err: '' };
+  render();
+  try {
+    const d = await api('GET', `${BASE}/api/boxes/${encodeURIComponent(id)}/history?days=${days}`);
+    if (seq !== histSeq) return;
+    S.hist = { box: id, days, data: d, busy: false, err: '', at: Date.now() };
+  } catch (e) {
+    if (seq !== histSeq) return;
+    S.hist = { ...S.hist, busy: false, err: e.message };
+  }
+  render();
+}
+function histChart(title, sub, lines, yMax, yFmt, from, to, legend) {
+  const W = 600, H = 120;
+  const polys = lines.map(([cls, pts]) => pts.map((p) => `<polyline class="${cls}" points="${p}"/>`).join('')).join('');
+  return `<div class="panel" style="margin-top:14px"><div class="chart-head" style="margin-bottom:6px"><div><div class="tile-label">${title}</div><div class="note">${sub}</div></div>${legend || ''}</div>
+    <div style="display:grid;grid-template-columns:auto 1fr;gap:8px;align-items:stretch">
+      <div class="note" style="display:flex;flex-direction:column;justify-content:space-between;text-align:right">${[1, 0.5, 0].map((f) => `<span>${esc(yFmt(yMax * f))}</span>`).join('')}</div>
+      <svg class="histsvg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(title)}">
+        <line class="grid" x1="0" y1="${H / 2}" x2="${W}" y2="${H / 2}"/>${polys}</svg>
+    </div>
+    <div class="note" style="display:flex;justify-content:space-between;margin-left:40px"><span>${esc(new Date(from).toLocaleDateString())}</span><span>now</span></div></div>`;
+}
+function tabHistory(b) {
+  const H = S.hist?.box === b.id ? S.hist : null, days = H?.days || 7;
+  const seg = `<div class="seg" role="group" aria-label="window">${[7, 30].map((n) => `<button class="${days === n ? 'on' : ''}" aria-pressed="${days === n}" data-act="hist:days" data-days="${n}">${n} days</button>`).join('')}</div>`;
+  const head = `<div class="chart-head"><div><div class="tile-label">history · last ${days} days</div>
+    <div class="note">hourly, from this dashboard's own polls (kept 31 days; an hour the dashboard was not running stays empty) · traffic is PMSS's daily accounting</div></div>${seg}</div>`;
+  if (!H || (!H.data && H.busy)) return `<div class="chart">${head}<div class="empty pulse">loading…</div></div>`;
+  if (!H.data) return `<div class="chart">${head}<div class="empty"><span class="bad">${esc(H.err)}</span></div></div>`;
+  const d = H.data, P = d.points || [], sm = d.summary || {};
+  const from = Date.parse(d.since), to = Date.now();
+  if (!P.length) return `<div class="chart">${head}<div class="empty">nothing recorded yet: the first hour is written five minutes after this version starts polling the box</div></div>`;
+  const pct = (v) => v === null || v === undefined ? '—' : fmtPctFine(v);
+  const quota = Math.max(0, ...P.map((p) => p.disk_quota || 0)), usedMax = Math.max(0, ...P.map((p) => p.disk_used || 0));
+  const diskMax = Math.max(quota, usedMax, 1);
+  const ioMax = niceMax(Math.max(5, ...P.map((p) => p.iowait_peak || 0)));
+  const L = (get, max) => pfmView.historyLines(P, get, from, to, max, 600, 120);
+  const tr = pfmView.historyTraffic(d.traffic, days), MIB = KIB * KIB;
+  const growth = sm.disk_growth;
+  const strip = `<div class="ministrip">
+      <div><div class="tile-label">disk growth</div><div class="v">${growth === null || growth === undefined ? '—' : (growth >= 0 ? '+' : '−') + fmtBytes(Math.abs(growth), 1)}</div></div>
+      <div><div class="tile-label">host iowait, average</div><div class="v">${pct(sm.iowait_avg)}</div></div>
+      <div><div class="tile-label">worst hour</div><div class="v">${pct(sm.iowait_hour_max)}</div></div>
+      <div><div class="tile-label">hours over ${sm.iowait_slow_pct || slowPct()}% iowait</div><div class="v">${sm.iowait_hours ? sm.iowait_bad_hours ?? 0 : '—'} <small class="muted">of ${sm.iowait_hours ?? 0}</small></div></div>
+      <div><div class="tile-label">host cpu busy, average</div><div class="v">${pct(sm.busy_avg)}</div></div>
+      <div><div class="tile-label">traffic (${tr.days.length} d)</div><div class="v"><span class="up">↑</span>${fmtBytes(tr.out_mib * MIB, 1)} <span class="muted" style="font-size:12px"><span class="down">↓</span>${fmtBytes(tr.in_mib * MIB, 1)}</span></div></div>
+    </div>`;
+  const legend = (items) => `<div class="legend">${items.map(([c, t]) => `<span><i style="background:${c}"></i>${t}</span>`).join('')}</div>`;
+  const trMax = niceMax(Math.max(1, ...tr.days.map((x) => (x.out_mib || 0) + (x.in_mib || 0))));
+  const bars = tr.days.map((x) => `<div class="bar" data-tip="${esc(`${x.date}  ↑ ${fmtBytes(x.out_mib * MIB, 1)}  ↓ ${fmtBytes(x.in_mib * MIB, 1)}`)}" style="height:100%">${x.out_mib > 0 ? `<div class="seg up" style="height:${x.out_mib / trMax * 100}%"></div>` : ''}${x.in_mib > 0 ? `<div class="seg down" style="height:${x.in_mib / trMax * 100}%"></div>` : ''}</div>`).join('');
+  return `<div class="chart">${head}${strip}
+    ${histChart('disk used', quota ? `quota ${fmtBytes(quota, 1)} · the hour's last reading` : 'the hour\'s last reading', [['q', L((p) => p.disk_quota, diskMax)], ['y', L((p) => p.disk_used, diskMax)]], diskMax, (v) => fmtBytes(v, 0), from, to, legend([['var(--accent)', 'used'], ['var(--dim)', 'quota']]))}
+    ${histChart('host iowait', 'share of the host\'s cpu time waiting on its disks: the hour\'s mean, and its worst poll', [['pk', L((p) => p.iowait_peak, ioMax)], ['y', L((p) => p.iowait_avg, ioMax)]], ioMax, (v) => fmtPct(v), from, to, legend([['var(--accent)', 'hourly mean'], ['var(--dim)', 'worst poll']]))}
+    ${histChart('host cpu busy', 'every tenant\'s cpu time on the host, hourly mean', [['y', L((p) => p.busy_avg, 100)]], 100, (v) => fmtPct(v), from, to)}
+    <div class="panel" style="margin-top:14px"><div class="chart-head" style="margin-bottom:6px"><div><div class="tile-label">daily traffic</div><div class="note">PMSS's accounting, the same as the traffic tab</div></div>${legend([['var(--s-up)', 'upload'], ['var(--s-down)', 'download']])}</div>
+      ${tr.days.length ? `<div class="plot" style="height:110px"><div class="bars">${bars}</div></div>` : '<div class="empty">no traffic data from PMSS yet</div>'}</div>
+    ${H.err ? `<div class="meta"><span class="bad">reload failed: ${esc(H.err)}</span></div>` : ''}
   </div>`;
 }
 function niceMax(v) {
@@ -1465,7 +1628,7 @@ function tabStorage(b) {
         <div><span>files</span><span>${b.disk.files_used ? `${b.disk.files_used.toLocaleString()} / ${b.disk.files_soft.toLocaleString()}` : '—'}</span></div>
         <div><span>home fs</span><span>${esc(b.host_sys.home_fs_type || '—')} · ${fmtBytes(b.host_sys.home_size, 0)} shared</span></div>
         <div><span>host free</span><span>${fmtBytes(b.host_sys.home_avail, 1)}</span></div>
-        <div><span>source</span><span class="muted">${b.disk.source === 'quota' ? 'live quota command' : b.disk.source === 'file' ? '~/.quota snapshot' : '—'}</span></div>
+        <div><span>source</span><span class="muted">${b.disk.source === 'quota' ? 'live quota command' : b.disk.source === 'file' ? '~/.quota snapshot' : b.disk.source === 'quota+file' ? 'live quota limits · usage from ~/.quota (includes container files)' : '—'}</span></div>
       </div>
       <div class="panel rows"><div class="tile-label">access</div>
         <div><span>sftp</span><span>${esc(b.user)}@${esc(b.hostname || b.host)}:${b.port}</span></div>
@@ -1492,7 +1655,7 @@ function tabTransfers(b) {
 // opens. dst_rev is the destination record the operator chose; picker is
 // the open folder list, confirm the reviewed copy waiting for its start.
 function blankXferDraft(boxId) {
-  return { box: boxId, src: '', dst_box: '', dst_rev: 0, dst_parent: '', dst_name: '', dst_mode: 'new', move: false, busy: false, picker: null, confirm: null, err: '' };
+  return { box: boxId, src: '', dst_box: '', dst_rev: 0, dst_parent: '', dst_name: '', dst_mode: 'new', move: false, streams: 1, busy: false, picker: null, confirm: null, err: '' };
 }
 function transferForm(b) {
   if (S.xferDraft?.box !== b.id) S.xferDraft = blankXferDraft(b.id);
@@ -1506,12 +1669,15 @@ function transferForm(b) {
     <div style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
       <label class="f">folder to copy, on ${esc(b.name)} <span class="muted">(relative to home, or absolute)</span>
         <span style="display:flex;gap:6px"><input data-xf="src" value="${esc(d.src)}" placeholder="downloads/finished" spellcheck="false"><button type="button" class="small" ${boxRef(b)} data-act="xfer:browse" data-side="src" ${ready}>browse</button></span></label>
-      <label class="f">destination box<select data-xf="dst_box"><option value="">choose…</option>${others.map((x) => `<option value="${x.id}" ${String(x.id) === String(d.dst_box) ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
+      <label class="f">destination box<select data-xf="dst_box"><option value="">choose…</option>${pfmView.boxChoices(others).map((x) => `<option value="${x.id}" ${String(x.id) === String(d.dst_box) ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}</select>
+        ${dst ? `<span class="hint">${esc(pfmView.boxIdentity(dst.user, dst.host, dst.port))}</span>` : ''}
         ${free !== null ? `<span class="hint">about ${esc(fmtBytes(free))} free in its quota (last poll; a copy that does not fit fails with “out of space”)</span>` : ''}</label>
       <label class="f">destination folder there <span class="muted">(existing; blank: its home)</span>
         <span style="display:flex;gap:6px"><input data-xf="dst_parent" value="${esc(d.dst_parent)}" placeholder="~" spellcheck="false"><button type="button" class="small" data-act="xfer:browse" data-side="dst" ${dst?.ready ? '' : 'disabled title="choose a destination box first"'}>browse</button></span></label>
     </div>
     ${transferModeChoice(b, d)}
+    <label class="f" style="margin-top:10px;max-width:520px">parallel streams<select data-xf="streams">${[1, 2, 4, 8].map((n) => `<option value="${n}" ${pfmView.transferStreams(d.streams) === n ? 'selected' : ''}>${n === 1 ? '1 (one rsync)' : n}</option>`).join('')}</select>
+      <span class="hint">several rsyncs at once, the files split between them by size: faster when one connection is the limit, not the disks. Each is one more login and process on both boxes; a single large file still goes in one stream; folder modification times may not match the source's.</span></label>
     <div class="f" style="margin-top:10px;display:grid;gap:6px;font-size:11px;color:var(--muted)">afterwards
       <label class="check"><input type="checkbox" data-xf="move" ${d.move ? 'checked' : ''}> move: remove the folder from ${esc(b.name)} once rsync reports every file delivered and checked (its exit code 0). Files changed meanwhile, symlinks and special files stay behind; a copy that ends any other way leaves the source as it is. Not with “keeping files already there”.</label>
     </div>
@@ -1560,12 +1726,23 @@ function transferConfirmPanel(b, d) {
   return `<div class="panel"><div class="tile-label">confirm the ${c.move ? 'move' : 'copy'}</div>
     <div style="display:grid;gap:6px;margin:10px 0">${c.lines.map((l, i) => `<div class="${i === 2 ? (c.move ? 'warn' : 'ok') : ''}">${esc(l)}</div>`).join('')}</div>
     ${c.exists ? `<div class="meta"><span class="bad">${esc(c.name)} already exists in that folder: the copy will be refused. Go back and choose another name.</span></div>` : ''}
+    ${transferEstimatePanel(c, d)}
     <div class="muted">Symlinks and special files are skipped. Progress shows below once it starts; cancel keeps what arrived complete${c.move ? ' and leaves the source as it is; the removal itself, once it begins, cannot be stopped' : ''}.</div>
     <div class="actions" style="margin-top:12px">
       <button data-act="xfer:start" ${d.busy || c.exists ? 'disabled' : ''}>${d.busy ? 'setting up…' : c.move ? 'start move' : 'start copy'}</button>
       <button class="ghost" data-act="xfer:back" ${d.busy ? 'disabled' : ''}>back</button>
     </div>
   </div>`;
+}
+// The optional size check of the reviewed copy: a bounded scan of the
+// source folder on its box, compared with the destination's last poll.
+function transferEstimatePanel(c, d) {
+  const E = c.estimate;
+  const btn = `<button type="button" class="small" data-act="xfer:estimate" ${E?.busy || d.busy ? 'disabled' : ''}>${E?.busy ? 'measuring…' : E?.result ? 'measure again' : 'estimate size'}</button>`;
+  const body = E?.err ? `<div class="bad">${esc(E.err)}</div>`
+    : E?.result ? pfmView.estimateLines(E.result, (b) => fmtBytes(b)).map((l) => `<div class="${l.kind}">${esc(l.text)}</div>`).join('')
+    : `<div class="muted">Optional: count the source folder's files and size on ${esc(boxById(c.srcBox)?.name || 'the source')} (at low priority, up to ${20} s) and compare with the destination's free quota.</div>`;
+  return `<div class="panel" style="margin:0 0 10px;background:var(--bg)"><div style="display:flex;gap:8px;align-items:center;justify-content:space-between"><span class="tile-label">size check</span>${btn}</div><div style="display:grid;gap:4px;margin-top:6px">${body}</div></div>`;
 }
 // listDirs reads one folder of box (id, rev): the listing is refused (409)
 // if the box record is no longer the revision the form holds.
@@ -1589,7 +1766,11 @@ async function pickerOpen(rel) {
 }
 function transferCard(v) {
   const st = pfmView.transferState(v), p = v.progress, src = boxById(v.src_box), dst = boxById(v.dst_box), modeLabel = pfmView.transferModeLabel(v);
-  const name = (n, id) => esc(n || `box ${id} (removed)`);
+  // The identity is the one the job was set up against, not the box's now.
+  const name = (n, id, ep) => {
+    const who = pfmView.endpointIdentity(ep), label = n || `box ${id} (removed)`;
+    return esc(who && who !== n ? `${label} — ${who}` : label);
+  };
   const counts = [];
   if (v.kept) counts.push(`${v.kept} existing files kept`);
   if (v.conflicts) counts.push(`${v.conflicts} name conflicts (a file against a folder) skipped`);
@@ -1608,7 +1789,7 @@ function transferCard(v) {
   if (st.over) btn.push(`<button class="small ghost" data-act="xfer:dismiss" data-id="${v.id}" ${v.cleanup?.length ? `data-force="1" data-confirm="Cleanup is still owed: ${esc(v.cleanup.join('; '))}. Forget this copy anyway? Those items would have to be removed by hand."` : ''}>dismiss</button>`);
   return `<div class="panel xfer" id="xfer-${Number(v.id)}">
     <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:baseline">
-      <div><span class="${st.kind}">${esc(st.label)}</span> <span class="muted">${name(v.src_name, v.src_box)}:</span>${esc(v.src_path)} <span class="muted">${v.move ? '⇢ move to' : '→'} ${name(v.dst_name, v.dst_box)}:</span>${esc(v.dst_path)}${modeLabel ? ` <span class="muted">(${esc(modeLabel)})</span>` : ''}</div>
+      <div><span class="${st.kind}">${esc(st.label)}</span> <span class="muted">${name(v.src_name, v.src_box, v.src_endpoint)}:</span>${esc(v.src_path)} <span class="muted">${v.move ? '⇢ move to' : '→'} ${name(v.dst_name, v.dst_box, v.dst_endpoint)}:</span>${esc(v.dst_path)}${modeLabel ? ` <span class="muted">(${esc(modeLabel)})</span>` : ''}${v.streams > 1 ? ` <span class="muted">· ${Number(v.streams)} streams</span>` : ''}</div>
       <div class="actions">${btn.join('')}</div>
     </div>
     ${st.over ? '' : `<div class="meter thick" style="margin:10px 0 6px"><i style="width:${pfmView.transferMeter(v)}%"></i></div>`}
@@ -1630,7 +1811,7 @@ async function transferAction(a, act) {
   if (a === 'xfer:browse') {
     const side = act.dataset.side, b = boxById(side === 'src' ? d.box : Number(d.dst_box));
     if (!b) return;
-    d.picker = { side, box: b.id, boxName: b.name, rev: side === 'src' ? Number(act.dataset.rev) : d.dst_rev, listing: null, busy: false, err: '' };
+    d.picker = { side, box: b.id, boxName: pfmView.boxLabel(b), rev: side === 'src' ? Number(act.dataset.rev) : d.dst_rev, listing: null, busy: false, err: '' };
     await pickerOpen(side === 'src' ? d.src : d.dst_parent);
     return;
   }
@@ -1655,9 +1836,21 @@ async function transferAction(a, act) {
       if (S.xferDraft !== d) return;
       if (!sl.rel) throw new Error('choose a folder inside the home, not the whole home');
       if (mode !== 'new' && !dl.rel) throw new Error('choose a folder inside the destination\'s home to copy into, not the whole home');
-      d.confirm = pfmView.transferConfirmation(src, sl, dst, dl, name, mode, move);
+      d.confirm = pfmView.transferConfirmation(src, sl, dst, dl, name, mode, move, d.streams);
     } catch (e) { d.err = e.message; }
     finally { d.busy = false; render(); }
+    return;
+  }
+  if (a === 'xfer:estimate') {
+    const c = d?.confirm;
+    if (!c || c.estimate?.busy) return;
+    const E = c.estimate = { busy: true }; render();
+    try {
+      E.result = await api('POST', `${BASE}/api/boxes/${encodeURIComponent(c.srcBox)}/transfers/estimate?rev=${encodeURIComponent(c.srcRev)}`,
+        { path: String(c.srcPath), dst_box: Number(c.dstBox), dst_rev: Number(c.dstRev) || 0, dst_mode: pfmView.transferMode(c.mode) });
+    } catch (e) { E.err = e.message; }
+    E.busy = false;
+    if (S.xferDraft === d && d.confirm === c) render(); // the answer belongs to this confirmation only
     return;
   }
   if (a === 'xfer:start') {
@@ -2058,6 +2251,7 @@ function viewSettings() {
       <label class="row">refresh interval${sel('poll_interval_sec', [[10, '10 s'], [30, '30 s'], [60, '60 s'], [120, '2 min'], [300, '5 min']], s.poll_interval_sec)}</label>
       <label class="row">disk alert threshold${sel('disk_threshold_pct', [[80, '80%'], [90, '90%'], [95, '95%']], s.disk_threshold_pct)}</label>
       <label class="row">traffic alert threshold${sel('traffic_threshold_pct', [[75, '75%'], [90, '90%'], [100, '100%']], s.traffic_threshold_pct)}</label>
+      <label class="row">slow hour (host iowait)${sel('iowait_slow_pct', [[10, 'over 10%'], [15, 'over 15%'], [20, 'over 20%'], [30, 'over 30%'], [50, 'over 50%']], s.iowait_slow_pct)}</label>
       <label class="row">renewal warning${sel('renewal_warn_days', [[3, '3 days'], [7, '7 days'], [14, '14 days'], [30, '30 days']], s.renewal_warn_days)}</label>
       <label class="row">directory measurement${sel('du_interval_hours', [[0, 'manual only'], [6, 'every 6 h'], [12, 'every 12 h'], [24, 'daily'], [168, 'weekly']], s.du_interval_hours)}</label>
     </div>
@@ -2127,12 +2321,15 @@ function viewServices() {
   const v = S.services;
   if (!v?.configured) return '';
   const status = v.error ? `<span class="bad">${esc(v.error)}</span>` : v.synced_at ? `synced ${fmtAgo(v.synced_at)}${v.generated_at ? ` · feed generated ${fmtAgo(v.generated_at)}` : ''}` : 'not synced yet';
+  // The status toggles only choose the rows listed: the monthly cost is the server's, over every current service.
+  const { statuses, shown } = pfmView.serviceStatusFilter(v.services, S.svcHidden);
+  const count = shown.length === v.services.length ? `${v.services.length}` : `${shown.length} of ${v.services.length}`;
   return `<div class="svc">
     <div class="head" style="margin:24px 0 10px"><div><div class="eyebrow">pulsedmedia.com${v.client_id ? ` · client ${v.client_id}` : ''}</div><h2 style="margin:0">Services</h2><div class="hint" style="margin-top:4px">${status}</div></div>
-      <div class="actions"><span class="muted" style="font-size:12px">${v.services.length} services${v.currency ? ` · ${fmtMoney(v.monthly_cost, v.currency)}/mo` : ''}</span><button data-act="svc:sync">sync now</button></div></div>
-    ${v.services.length ? `<div class="table svc-table">
+      <div class="actions">${pfmView.serviceStatusToggles(statuses)}<span class="muted" style="font-size:12px">${count} services${v.currency ? ` · ${fmtMoney(v.monthly_cost, v.currency)}/mo` : ''}</span><button data-act="svc:sync">sync now</button></div></div>
+    ${!v.services.length ? '<div class="empty">no services on this account</div>' : !shown.length ? '<div class="empty">every service has a hidden status</div>' : `<div class="table svc-table">
       <div class="trow head"><span>product</span><span>login</span><span>price</span><span>per month</span><span>next due</span><span>status</span><span>box</span></div>
-      ${v.services.map((sv) => { const b = sv.box_id ? boxById(sv.box_id) : null; const d = daysUntil(sv.next_due); return `
+      ${shown.map((sv) => { const b = sv.box_id ? boxById(sv.box_id) : null; const d = daysUntil(sv.next_due); return `
       <div class="trow">
         <div class="ellip"><div class="ellip" title="${esc(sv.product)}">${esc(sv.product)}</div><div class="sub">${esc(sv.group || '')}${sv.registered ? ` · since ${esc(sv.registered)}` : ''}</div></div>
         <div class="ellip"><div class="ellip">${esc(sv.username || '—')}@${esc(sv.domain)}</div><div class="sub">${sv.login_url ? `<a href="${esc(safeHref(sv.login_url))}" target="_blank" rel="noopener">web ui ↗</a>` : ''}${sv.permanent_address ? ` <a href="${esc(safeHref(sv.permanent_address))}" target="_blank" rel="noopener">permanent ↗</a>` : ''}</div></div>
@@ -2142,7 +2339,7 @@ function viewServices() {
         <span class="${sv.status === 'Active' ? 'ok' : 'warn'}">${esc(sv.status)}</span>
         <span>${b ? `<a href="#/box/${b.id}" title="matched by ${esc(sv.matched_by || '')}">${esc(b.name)}</a>` : sv.username ? `<button class="small" data-act="svc:add" data-id="${sv.id}">+ add box</button>` : '<span class="muted">—</span>'}</span>
       </div>`; }).join('')}
-    </div>` : '<div class="empty">no services on this account</div>'}
+    </div>`}
   </div>`;
 }
 
@@ -2184,6 +2381,7 @@ document.addEventListener('click', async (e) => {
     history.replaceState(null, '', `#/box/${S.selId}/${S.tab}`);
     if (S.tab === 'logs') rescanLogsIfStale();
     if (S.tab === 'transfers') void loadTransfers();
+    if (S.tab === 'history') void loadHistory(S.selId);
     render();
     return;
   }
@@ -2388,7 +2586,7 @@ async function settingsAction(a) {
 function settingsPatch(draft, touched) {
   const d = {};
   for (const k of Object.keys(touched)) if (k in draft) d[k] = draft[k];
-  for (const k of ['poll_interval_sec', 'disk_threshold_pct', 'traffic_threshold_pct', 'renewal_warn_days', 'du_interval_hours', 'card_min_px']) if (k in d) d[k] = Number(d[k]);
+  for (const k of ['poll_interval_sec', 'disk_threshold_pct', 'traffic_threshold_pct', 'renewal_warn_days', 'du_interval_hours', 'card_min_px', 'iowait_slow_pct']) if (k in d) d[k] = Number(d[k]);
   if (draft.pm_api_key) { d.pm_api_key = draft.pm_api_key; delete d.clear_pm_api_key; }
   else { delete d.pm_api_key; if (draft.clear_pm_api_key) d.clear_pm_api_key = true; else delete d.clear_pm_api_key; }
   if ('pmdb_enabled' in d) d.pmdb_enabled = !!d.pmdb_enabled;
@@ -2396,6 +2594,7 @@ function settingsPatch(draft, touched) {
 }
 async function servicesAction(a, act) {
   if (a === 'svc:sync') { act.disabled = true; toast('syncing services from pulsedmedia.com…'); const synced = await api('POST', BASE + '/api/services/sync'); servicesSeq++; S.services = synced; await loadState(); toast(`synced ${S.services.services.length} services`, 'ok'); render(); }
+  else if (a === 'svc:status') { S.svcHidden = pfmView.toggleServiceStatus(S.svcHidden, act.dataset.status); saveSvcHidden(); render(); }
   else if (a === 'svc:add') {
     const sv = (S.services?.services || []).find((x) => String(x.id) === act.dataset.id);
     if (!sv) return;
@@ -2428,6 +2627,9 @@ async function runAction(a, act) {
   else if (a === 'app:watch') await appWatchAction(act);
   else if (a.startsWith('log:')) await logAction(a, act);
   else if (a.startsWith('xfer:')) await transferAction(a, act);
+  else if (a === 'cmp:days') await loadCompare(Number(act.dataset.days) === 30 ? 30 : 7);
+  else if (a === 'cmp:sort') { const k = act.dataset.key, c = S.cmp.sort; S.cmp.sort = { key: k, dir: c.key === k ? (c.dir === 'desc' ? 'asc' : 'desc') : (CMP_ASC.has(k) ? 'asc' : 'desc') }; render(); }
+  else if (a === 'hist:days') await loadHistory(S.selId, Number(act.dataset.days) === 30 ? 30 : 7);
   else if (a.startsWith('pw:')) await passwordAction(a, act);
   else if (a === 'ack' || a === 'ack-all' || a === 'alert:dismiss' || a === 'alerts:clear-resolved') await alertsAction(a, act);
   else if (a.startsWith('settings:')) await settingsAction(a);
