@@ -125,6 +125,15 @@ sec df_home; bounded 10 df -B1 --output=size,used,avail,fstype "$home" | tail -n
 sec quota; bounded 10 quota -v -w
 sec quota_file; cat "$home/.quota" 2>/dev/null
 sec quota_mtime; stat -c %Y "$home/.quota" 2>/dev/null
+# PMSS's two disk bonus markers: ~/.bonus is the applied Free Bonus Disk
+# percent, ~/.bonusQuota additional disk GiB already in the enforced quota.
+# They are independent (the GiB is not derived from the percentage).
+# Root-owned but group-readable; either file may be absent, and the parser
+# then shows nothing rather than zero. Both are read bounded and capped: the
+# values are two or four characters, so anything longer is not a bonus and
+# must not eat the snapshot's output budget.
+sec disk_bonus; bounded 5 head -c 32 "$home/.bonus" 2>/dev/null
+sec disk_bonus_quota; bounded 5 head -c 32 "$home/.bonusQuota" 2>/dev/null
 sec traffic; head -c 262145 "$home/.trafficData" 2>/dev/null
 sec traffic_in; head -c 262145 "$home/.trafficDataIngress" 2>/dev/null
 sec traffic_limit; cat "$home/.trafficLimit" 2>/dev/null
@@ -277,19 +286,26 @@ echo "uid $uid"
 // acceptor can half-close (shutdown SHUT_WR) and still read, so filtering
 // on ESTABLISHED would miss it; a missing accepting row refuses too.
 //
-// Lines: "base hex|dec", then "c <localport> <uid> <state> <peeraddr>" for
-// client sides and "s <peerport> <uid> <state> <localaddr>" for accepting
-// sides, from /proc/net/tcp{,6} (hex) or, where those are root-only, from
-// ss -Htnp (dec; uid is ours for our own processes' sockets, else x).
-// "privacy" marks a box that hides non-listening sockets by policy
+// Lines: "base hex", then "c <localport> <uid> <state> <peeraddr>" for
+// client sides and "s <peerport> <uid> <state> <localaddr> <inode> <timer>"
+// for accepting sides, from /proc/net/tcp{,6}.
+//
+// "privacy" marks a box whose kernel tables this account may not read
 // (Pulsed Media's socket-table privacy, ADR 0068): the caller falls back
-// to the listener check there. The policy is recognised by its opt-in
-// marker file, or, since the PMSS update of 2026-10-22 made /etc/seedbox
-// itself root-only on some hosts, by its signature: the kernel's tables
-// present but denied to this account while ss still lists listeners and
-// reports no non-listening socket at all. Any other failure to inspect
-// prints "failed <rc>" and the caller refuses: a gate that cannot run
-// must not pass.
+// to the listener check there. Recognised by the policy's opt-in marker
+// file or by the tables being present but denied to us (the PMSS update
+// of 2026-10-22 made /etc/seedbox root-only on some hosts, hiding the
+// marker). There is no ss fallback for this check: our tunnel's client
+// socket belongs to the box's sshd session process, which ss -p cannot
+// attribute to a tenant (sshd makes itself non-dumpable), so it lists as
+// nobody's and the check could never pass. That is the state of a host
+// where the policy's first stage (the tables) applies and its sock_diag
+// filter did not load (PMSS #1303): ss still lists every tenant's
+// sockets, and every connection was refused. The listener check, which
+// ss can serve (it attributes the listener to our qBittorrent), is what
+// such a host gets until PMSS offers tenants a view of their own sockets.
+// Any other failure (tables absent, or readable but empty) prints
+// "failed" and the caller refuses: a gate that cannot run must not pass.
 func EstablishedScript(port int) string {
 	return "#!/bin/sh\nLC_ALL=C; export LC_ALL\nport=" + strconv.Itoa(port) + "\n" +
 		`uid=$(id -u)
@@ -297,28 +313,17 @@ echo "uid $uid"
 hp=$(printf '%04X' "$port")
 tables="${PMSS_TCP_TABLES:-/proc/net/tcp /proc/net/tcp6}"
 marker="${PMSS_PRIVACY_MARKER:-/etc/seedbox/config/socket-table-privacy.enabled}"
-rows=$(awk -v hp="$hp" '$4!="0A"{n++; l=$2; r=$3; lp=l; sub(/.*:/,"",lp); rp=r; sub(/.*:/,"",rp); la=l; sub(/:.*/,"",la); ra=r; sub(/:.*/,"",ra); if (rp==hp) print "c", lp, $8, $4, ra; if (lp==hp) print "s", rp, $8, $4, la} END{print "seen", n+0}' $tables 2>/dev/null)
+rows=$(awk -v hp="$hp" '$4!="0A"{n++; l=$2; r=$3; lp=l; sub(/.*:/,"",lp); rp=r; sub(/.*:/,"",rp); la=l; sub(/:.*/,"",la); ra=r; sub(/:.*/,"",ra); if (rp==hp) print "c", lp, $8, $4, ra; if (lp==hp) {tt=$6; sub(/:.*/,"",tt); print "s", rp, $8, $4, la, $10, tt}} END{print "seen", n+0}' $tables 2>/dev/null)
 if [ -n "$rows" ] && [ "${rows##*seen }" != "0" ]; then
   echo "base hex"; printf '%s\n' "$rows"
 else
-  out=$(timeout 10 ss -Htnp 2>/dev/null); rc=$?
-  if [ "$rc" -ne 0 ]; then
-    echo "failed $rc"
-  elif [ -n "$out" ]; then
-    echo "base dec"
-    printf '%s\n' "$out" | awk -v uid="$uid" -v port="$port" '{o="x"; if ($6 ~ /^users:\(\(/) o=uid; m=split($4,a,":"); lp=a[m]; la=substr($4,1,length($4)-length(lp)-1); sub(/%.*/,"",la); m=split($5,b,":"); rp=b[m]; ra=substr($5,1,length($5)-length(rp)-1); sub(/%.*/,"",ra); if (rp==port) print "c", lp, o, $1, ra; if (lp==port) print "s", rp, o, $1, la}'
+  first=${tables%% *}
+  if [ -e "$marker" ] || { [ -e "$first" ] && ! [ -r "$first" ]; }; then
+    echo "privacy"
+    ` + listenIdentShell + `  elif [ -e "$first" ]; then
+    echo "failed table-empty"
   else
-    # ss ran and listed no non-listening socket at all, not even this
-    # account's own tunnel: the privacy policy, if its whole signature
-    # shows (the marker, or the kernel's tables present but denied to us
-    # while ss can still list listeners, which proves ss works and the
-    # filter lets LISTEN through). Anything else is a failure.
-    first=${tables%% *}
-    if [ -e "$marker" ] || { [ -e "$first" ] && ! [ -r "$first" ] && [ -n "$(timeout 10 ss -Hltnp 2>/dev/null)" ]; }; then
-      echo "privacy"
-    else
-      echo "failed $rc"
-    fi
+    echo "failed no-table"
   fi
 fi
 echo end
@@ -336,13 +341,11 @@ echo end
 // Fallback: PMSS's opt-in socket-table privacy (its ADR 0068) makes those
 // tables root-only. Its documented tenant workflow, ss -tlnp, keeps working
 // (the stage-2 netlink filter lets LISTEN dumps through), so the listing
-// comes from ss as "d <port> <uid|x> <addr>": our uid when the socket
-// belongs to one of our processes (ss -p can only resolve those; another
-// account's /proc/<pid>/fd is unreadable), x when its owner cannot be seen.
-// The parser treats x as a foreign owner, so the check still fails closed.
-// Deliberately NOT ss -e, which would name the uid: it appends the socket's
-// cgroup path verbatim, a directory name the socket's owner chooses, which
-// can contain "uid:<ours>" or even a newline and a fabricated row.
+// comes from ss -e as "d <port> <uid|x> <addr>" (see ssListenAwk): the
+// owner uid the kernel reports for the socket. Not ss -p: it matches
+// sockets to processes by inode number, a wrapping 32-bit counter, so a
+// listener whose inode number equals one of our sockets' was labelled
+// ours.
 const listenShell = `l=$(awk '$4=="0A"{x=$2; a=x; sub(/.*:/,"",x); sub(/:.*/,"",a); print "h", x, $8, a}' /proc/net/tcp /proc/net/tcp6 2>/dev/null)
 if [ -n "$l" ]; then printf '%s\n' "$l"; else echo "via ss"; ` + listenViaSS + `; fi
 `
@@ -352,7 +355,50 @@ if [ -n "$l" ]; then printf '%s\n' "$l"; else echo "via ss"; ` + listenViaSS + `
 // State Recv-Q Send-Q Local Peer Process. The address is everything before
 // the last colon of Local (a %interface suffix dropped); a Process column
 // that starts with users:(( is one of our own sockets.
-const listenViaSS = `timeout 10 ss -Hltnp 2>/dev/null | awk -v uid="$uid" '$1=="LISTEN"{n=split($4,a,":"); p=a[n]; ad=substr($4,1,length($4)-length(p)-1); sub(/%.*/,"",ad); o="x"; if ($6 ~ /^users:\(\(/) o=uid; print "d", p, o, ad}'`
+const listenViaSS = `timeout 10 ss -Hltne 2>/dev/null | awk '` + ssListenAwk + ` print "d", p, u, ad}'`
+
+// ssListenAwk reads one ss -Hltne row into p (port), ad (address), u (the
+// owner uid, or x) and k (the socket cookie: hex, - when ss printed none,
+// ? when what it printed is not a nonzero 64-bit value), for the caller's
+// print. Positional, from the kernel-formatted columns only: State Recv-Q
+// Send-Q Local Peer, then uid:N (absent for uid 0, as ss leaves it out),
+// ino:N, sk:HEX. Everything after (cgroup:<path>, a directory name the
+// socket's owner chooses, so text that can read "uid:<ours>") is never
+// looked at; a row that does not have that shape is x, which refuses.
+// Each line is one kernel record: the only free text ss -e (without -p)
+// prints is that cgroup path and an interface scope, and the kernel
+// rejects '\n' in both (cgroup_mkdir and cgroup1_rename in
+// kernel/cgroup/, "to prevent making /proc/<pid>/cgroup unparsable";
+// cgroup v2 forbids renames; dev_valid_name refuses whitespace).
+const ssListenAwk = `function ck(f) { if (f !~ /^sk:/) return "-"; f=substr(f,4); return (f ~ /^[0-9a-f]+$/ && length(f) <= 16 && f !~ /^0+$/) ? f : "?" }
+$1=="LISTEN"{n=split($4,a,":"); p=a[n]; sc=substr($4,1,length($4)-length(p)-1); ad=sc; sub(/%.*/,"",ad); u="x"; k="-"; i=0
+  if ($6 ~ /^uid:[0-9]+$/ && $7 ~ /^ino:[0-9]+$/) { u=substr($6,5); k=ck($8); i=(k=="-") ? 8 : 9 }
+  else if ($6 ~ /^ino:[0-9]+$/) { u=0; k=ck($7); i=(k=="-") ? 7 : 8 }
+  nl=(i > 0 && $i ~ /^cgroup:/) ? 1 : 0;`
+
+// listenIdentShell prints the listening sockets on $port as ss reports them
+// to this account, "l <port> <uid|x> <cookie|-|?> <addr[%scope]> <nl>"
+// each (nl: 1 when the row carries the cgroup field right after the kernel
+// fields, which only ss's netlink (inet-diag) path prints, never its /proc
+// fallback; the field's text, the owner's to choose, is never read),
+// "lrc <rc>" for ss's exit status, and "ltab denied" when /proc/net/tcp
+// and tcp6 are both unreadable to this account, before and after ss ran.
+// The variables that point ss at other inputs are unset. What
+// ListenerIdentity reads. It needs $port.
+const listenIdentShell = `unset PROC_NET_TCP PROC_ROOT TCPDIAG_FILE
+lr=denied; for lt in ${PMSS_TCP_TABLES:-/proc/net/tcp /proc/net/tcp6}; do [ -r "$lt" ] && lr=readable; done
+lo=$(timeout 10 ss -Hltne "sport = :$port" 2>/dev/null); lrc=$?
+for lt in ${PMSS_TCP_TABLES:-/proc/net/tcp /proc/net/tcp6}; do [ -r "$lt" ] && lr=readable; done; echo "ltab $lr"
+echo "lrc $lrc"
+[ -n "$lo" ] && printf '%s\n' "$lo" | awk '` + ssListenAwk + ` print "l", p, u, k, sc, nl}'
+`
+
+// ListenerScript reports the listening socket on 127.0.0.1:<port> for the
+// listener-continuity check (ListenerIdentity): run just before a tunnel
+// connection is opened, and again (inside EstablishedScript) after it.
+func ListenerScript(port int) string {
+	return "#!/bin/sh\nLC_ALL=C; export LC_ALL\nport=" + strconv.Itoa(port) + "\n" + listenIdentShell + "echo end\n"
+}
 
 // logDirsShell and logFilesShell are the places under the home where the
 // PMSS stack and the apps customers install on it keep their logs, as shell

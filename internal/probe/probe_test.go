@@ -68,6 +68,10 @@ Disk quotas for user ragnar (uid 1001):
       /dev/md2 1739461632* 2097152000 2621440000   6days   12345 1000000 1250000        
 @@quota_file
 @@quota_mtime
+@@disk_bonus
+37
+@@disk_bonus_quota
+2679
 @@traffic
 a:2:{s:3:"raw";a:5:{s:5:"month";d:6963.25;s:4:"week";i:1200;s:3:"day";d:0;s:4:"hour";d:12.5;s:5:"15min";d:3;}s:5:"daily";a:2:{s:10:"2026/10/15";d:220.5;s:10:"2026/10/16";i:40;}}
 @@traffic_in
@@ -154,6 +158,9 @@ func TestParse(t *testing.T) {
 	q := snap.Quota
 	if !q.OK || q.Source != "quota" || q.UsedBytes != 1739461632*1024 || q.SoftBytes != 2097152000*1024 || q.FilesUsed != 12345 {
 		t.Fatalf("quota: %+v", q)
+	}
+	if q.BonusPct != 37 || q.BonusGiB != 2679 {
+		t.Fatalf("disk bonus: %+v", q)
 	}
 	tr := snap.Traffic
 	if !tr.Out.OK || tr.Out.MonthMiB != 6963.25 || tr.Out.Daily["2026/10/16"] != 40 {
@@ -449,6 +456,49 @@ func TestQuotaContainerUsage(t *testing.T) {
 	}
 }
 
+// The disk bonus is its own pair of files, so it survives a quota command
+// that failed, and absent files mean no bonus rather than a zero one.
+func TestParseQuotaBonusAlone(t *testing.T) {
+	q := parseQuota(map[string]string{"disk_bonus": "37", "disk_bonus_quota": "2679"}, time.Now())
+	if q.OK || q.BonusPct != 37 || q.BonusGiB != 2679 {
+		t.Fatalf("without quota: %+v", q)
+	}
+	q = parseQuota(map[string]string{"quota": "Disk quotas for user u (uid 1):\n     Filesystem   space   quota   limit   grace   files   quota   limit   grace\n       /dev/md2   1659G   2000G   2500G           12345   1000k   1250k\n"}, time.Now())
+	if !q.OK || q.BonusPct != 0 || q.BonusGiB != 0 {
+		t.Fatalf("without bonus files: %+v", q)
+	}
+}
+
+// A junk marker must not hide the quota. ParseFloat accepts "inf", which
+// JSON rejects, so every bad value leaves both bonus fields at zero while the
+// quota still parses.
+func TestParseQuotaBonusIgnoresBadValues(t *testing.T) {
+	quota := "Disk quotas for user u (uid 1):\n     Filesystem   space   quota   limit   grace   files   quota   limit   grace\n       /dev/md2   1659G   2000G   2500G           12345   1000k   1250k\n"
+	bad := []string{"", " ", "abc", "inf", "+inf", "-inf", "Infinity", "NaN", "1e400", "0", "-5", "37\n41", strings.Repeat("9", 400)}
+	for _, v := range bad {
+		q := parseQuota(map[string]string{"quota": quota, "disk_bonus": v, "disk_bonus_quota": v}, time.Now())
+		if !q.OK {
+			t.Fatalf("%q: quota lost: %+v", v, q)
+		}
+		if q.BonusPct != 0 || q.BonusGiB != 0 {
+			t.Fatalf("%q: bonus kept: %+v", v, q)
+		}
+	}
+	// A value past either cap is treated like a corrupt file too.
+	for _, v := range []string{"10001", "1e12"} {
+		if q := parseQuota(map[string]string{"disk_bonus": v}, time.Now()); q.BonusPct != 0 {
+			t.Fatalf("pct %q: %+v", v, q)
+		}
+	}
+	if q := parseQuota(map[string]string{"disk_bonus_quota": "1e12"}, time.Now()); q.BonusGiB != 0 {
+		t.Fatalf("gib 1e12: %+v", q)
+	}
+	// And the boundary values still pass.
+	if q := parseQuota(map[string]string{"disk_bonus": "10000"}, time.Now()); q.BonusPct != 10000 {
+		t.Fatalf("pct at cap: %+v", q)
+	}
+}
+
 func TestQuotaHumanized(t *testing.T) {
 	text := `Disk quotas for user foo (uid 1001): 
      Filesystem   space   quota   limit   grace   files   quota   limit   grace
@@ -642,6 +692,18 @@ d 80 0`
 	snap2, _ := Parse([]byte("@@uid\n1001\n@@listen\n@@end\n"), time.Now())
 	if ok, reason := snap2.PortOwner(8080); ok || snap2.ListenersKnown || !strings.Contains(reason, "could not read") {
 		t.Fatalf("unknown listeners must refuse: %v %q", ok, reason)
+	}
+	// PortForeign names another owner only: not ours, nobody, or no reading.
+	if !snap.PortForeign(8080) || !snap.PortForeign(80) || snap.PortForeign(37849) || snap.PortForeign(9999) || snap2.PortForeign(8080) {
+		t.Fatal("PortForeign: foreign 8080/80 only")
+	}
+	snap.Listeners[7000], snap.Listeners[7001] = contestedPort, unknownOwner
+	if !snap.PortForeign(7000) || !snap.PortForeign(7001) {
+		t.Fatal("PortForeign: contested and invisible owners are foreign")
+	}
+	snap.UID = 0
+	if snap.PortForeign(8080) {
+		t.Fatal("PortForeign: no own uid, no verdict")
 	}
 }
 
@@ -1201,7 +1263,7 @@ func TestEstablishedOwner(t *testing.T) {
 		t.Fatalf("own connection refused: %s\n%s", reason, out)
 	}
 
-	uid := os.Getuid()
+	uid := 1001 // the canned tables' tenant: never root, whoever runs the test (Codex on #237)
 	mk := func(rows string) []byte { return []byte(fmt.Sprintf("uid %d\nbase hex\n%send\n", uid, rows)) }
 	own := fmt.Sprintf("c BEEF %d 01 0100007F\ns BEEF %d 01 0100007F\n", uid, uid)
 	if ok, known, reason := EstablishedOwner(mk(own), port); !ok || !known {
@@ -1247,14 +1309,65 @@ func TestEstablishedOwner(t *testing.T) {
 	if ok, _, reason := EstablishedOwner(mk(noise), port); ok || !strings.Contains(reason, "not in the box's socket table") {
 		t.Fatalf("absent connection: %v %s", ok, reason)
 	}
-	// ss fallback: decimal ports, an unattributable acceptor refuses.
-	dec := []byte(fmt.Sprintf("uid %d\nbase dec\nc 51234 %d ESTAB 127.0.0.1\ns 51234 x ESTAB 127.0.0.1\nend\n", uid, uid))
-	if ok, _, _ := EstablishedOwner(dec, port); ok {
-		t.Fatal("an unattributable acceptor must refuse")
+	// A time-wait record as acceptor (inode 0, timer 3, listed as uid 0 in
+	// FIN-WAIT-2 or TIME-WAIT): qBittorrent closed an idle connection of
+	// ours, whose side waits in CLOSE-WAIT. These are the rows read on pm3
+	// on 2026-11-21, which refused every new connection for up to a minute.
+	pm3 := fmt.Sprintf("s 9472 0 05 0100007F 0 03\nc 9472 %d 08 0100007F\ns 9474 0 06 0100007F 0 03\ns 9D12 0 06 0100007F 0 03\n", uid)
+	ownIno := fmt.Sprintf("c BEEF %d 01 0100007F\ns BEEF %d 01 0100007F 50272357 00\n", uid, uid)
+	if ok, _, reason := EstablishedOwner(mk(ownIno+pm3), port); !ok {
+		t.Fatalf("an orphaned acceptor of a closed leftover refused: %s", reason)
 	}
-	dec = []byte(fmt.Sprintf("uid %d\nbase dec\nc 51234 %d ESTAB 127.0.0.1\ns 51234 %d FIN-WAIT-2 127.0.0.1\nend\n", uid, uid, uid))
-	if ok, _, reason := EstablishedOwner(dec, port); !ok {
-		t.Fatalf("own acceptor via ss: %s", reason)
+	if ok, _, reason := EstablishedOwner(mk(pm3), port); ok || !strings.Contains(reason, "not visible") {
+		t.Fatalf("the leftover alone vouches for nothing: %v %s", ok, reason)
+	}
+	// A live socket has an inode: root's, or another account's half-closed
+	// one, still refuses; so does a connection we still send on whose
+	// acceptor is an orphan.
+	for _, row := range []string{
+		"s 05D2 0 01 0100007F 4242 00",
+		"s 05D2 0 05 0100007F 4242 00",
+		fmt.Sprintf("s 05D2 %d 05 0100007F 4242 00", uid+1),
+		fmt.Sprintf("s 05D2 %d 01 0100007F 0 00", uid+1), // queued on another account's listener
+		"s 05D2 0 05 0100007F 4242 03",                   // the timer without inode 0
+	} {
+		rows := ownIno + fmt.Sprintf("c 05D2 %d 08 0100007F\n%s\n", uid, row)
+		if ok, _, reason := EstablishedOwner(mk(rows), port); ok || !strings.Contains(reason, "another account") {
+			t.Fatalf("live acceptor %q must refuse: %v %s", row, ok, reason)
+		}
+	}
+	if ok, _, reason := EstablishedOwner(mk(ownIno+fmt.Sprintf("c 05D2 %d 01 0100007F\ns 05D2 0 05 0100007F 0 03\n", uid)), port); ok || !strings.Contains(reason, "not visible") {
+		t.Fatalf("an open connection with a dead acceptor: %v %s", ok, reason)
+	}
+	// An acceptor of ours with inode 0 and a live timer passes.
+	if ok, _, reason := EstablishedOwner(mk(fmt.Sprintf("c 05D2 %d 01 0100007F\ns 05D2 %d 01 0100007F 0 00\n", uid, uid)), port); !ok {
+		t.Fatalf("an inode-0 acceptor of ours refused: %s", reason)
+	}
+	// A connection the listener has not accept()ed yet is uid 0, inode 0,
+	// a live timer (measured on 6.12, 2026-11-23), as is an orphan not yet
+	// in time-wait: Pending, a refusal the caller may read again, with
+	// the socket's shape in the reason.
+	for _, row := range []string{"s 05D2 0 01 0100007F 0 00", "s 05D2 0 05 0100007F 0 00", "s 05D2 0 04 0100007F 0 01"} {
+		v := CheckEstablished(mk(ownIno+fmt.Sprintf("c 05D2 %d 01 0100007F\n%s\n", uid, row)), port)
+		f := strings.Fields(row)
+		if v.OK || !v.Known || !v.Pending || !strings.Contains(v.Reason, "no owner yet (state "+f[3]+", inode 0, timer "+f[6]+")") {
+			t.Fatalf("%q: %+v", row, v)
+		}
+	}
+	// A hard refusal of another connection wins over a pending one.
+	v := CheckEstablished(mk(fmt.Sprintf("c 05D2 %d 01 0100007F\ns 05D2 0 01 0100007F 0 00\nc BEEF %d 01 0100007F\ns BEEF %d 01 0100007F 4242 00\n", uid, uid, uid+1)), port)
+	if v.OK || v.Pending || !strings.Contains(v.Reason, fmt.Sprintf("another account (uid %d, state 01, inode 4242, timer 00)", uid+1)) {
+		t.Fatalf("hard refusal beside a pending one: %+v", v)
+	}
+	// Box text that is not of the kernel's form never reaches the reason.
+	v = CheckEstablished(mk(fmt.Sprintf("c 05D2 %d 01 0100007F\ns 05D2 %d 01<b> 0100007F 9x 00\n", uid, uid+1)), port)
+	if v.OK || !strings.Contains(v.Reason, "state ?, inode ?, timer 00") {
+		t.Fatalf("malformed fields: %+v", v)
+	}
+	// ss rows (a former fallback) are no evidence any more: refuse.
+	dec := []byte(fmt.Sprintf("uid %d\nbase dec\nc 51234 %d ESTAB 127.0.0.1\ns 51234 %d ESTAB 127.0.0.1\nend\n", uid, uid, uid))
+	if ok, known, _ := EstablishedOwner(dec, port); ok || !known {
+		t.Fatal("decimal rows must refuse")
 	}
 	// Policy fallback versus failure.
 	if _, known, _ := EstablishedOwner([]byte(fmt.Sprintf("uid %d\nprivacy\nend\n", uid)), port); known {
@@ -1271,18 +1384,23 @@ func TestEstablishedOwner(t *testing.T) {
 	}
 }
 
-// The script's decisions when /proc/net/tcp is unreadable: a failing ss is
-// a failure (refuse); a silent ss is the privacy fallback only when the
-// policy shows itself, by its marker or by its signature (the table
-// present but denied, ss still listing listeners), and a failure
-// otherwise; a working ss yields decimal rows.
+// The script's decisions when its hex path finds nothing. Tables present
+// but denied to this account, or the policy's marker: the privacy fallback
+// (listener check), whatever ss would list. ss is never consulted: on a
+// host where only the policy's first stage applies (PMSS #1303) ss lists
+// every socket but cannot attribute our sshd-held tunnel, so a check built
+// on it refused every connection. Tables absent or readable but empty
+// without the marker: a failure.
 func TestEstablishedScriptFallbacks(t *testing.T) {
 	bin := t.TempDir()
-	const absent, denied, readable = "no-such-table", "denied-table", "readable-table"
+	const absent, denied, empty = "no-such-table", "denied-table", "empty-table"
 	os.WriteFile(bin+"/"+denied, nil, 0)
-	os.WriteFile(bin+"/"+readable, nil, 0o600)
-	run := func(ss string, marker bool, table string) string {
-		os.WriteFile(bin+"/ss", []byte(ss), 0o700)
+	os.WriteFile(bin+"/"+empty, nil, 0o600)
+	// An ss that lists other tenants' sockets, as on a #1303 host; it
+	// must not matter, so it records how it was asked: the privacy branch
+	// may only list the port's listeners (for the continuity check).
+	os.WriteFile(bin+"/ss", []byte("#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/ss-args\"\necho 'ESTAB 0 0 127.0.0.1:41000 127.0.0.1:8089'\n"), 0o700)
+	run := func(marker bool, table string) string {
 		m := bin + "/absent"
 		if marker {
 			m = bin + "/marker"
@@ -1294,45 +1412,110 @@ func TestEstablishedScriptFallbacks(t *testing.T) {
 		out, _ := cmd.Output()
 		return string(out)
 	}
-	// ss that lists listeners (-l) but no other socket, as the privacy
-	// filter leaves it; and one that lists nothing at all.
-	silentButListeners := "#!/bin/sh\ncase \"$*\" in *l*) echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))';; esac\nexit 0\n"
-	silent := "#!/bin/sh\nexit 0\n"
-	if out := run("#!/bin/sh\nexit 255\n", false, denied); !strings.Contains(out, "failed 255") {
-		t.Fatalf("ss failing must report a failure: %q", out)
+	verdict := func(out string) (bool, bool) { ok, known, _ := EstablishedOwner([]byte(out), 8089); return ok, known }
+	if out := run(true, absent); !strings.Contains(out, "privacy") {
+		t.Fatalf("the marker is the privacy fallback: %q", out)
 	}
-	if out := run(silent, false, absent); !strings.Contains(out, "failed 0") {
-		t.Fatalf("ss printing nothing, no marker, no table at all: a failure: %q", out)
+	if out := run(false, absent); !strings.Contains(out, "failed no-table") {
+		t.Fatalf("no table and no marker is a failure: %q", out)
+	} else if ok, known := verdict(out); ok || !known {
+		t.Fatal("a failure must refuse")
 	}
-	if out := run(silent, true, absent); !strings.Contains(out, "privacy") || strings.Contains(out, "failed") {
-		t.Fatalf("ss printing nothing with the marker is the privacy fallback: %q", out)
+	if out := run(false, empty); !strings.Contains(out, "failed table-empty") {
+		t.Fatalf("a readable but empty table is a failure: %q", out)
 	}
-	if os.Getuid() != 0 { // root reads a mode-0 file, so the signature cannot be staged as root
-		// The marker out of reach (PMSS 2026-10-22 made /etc/seedbox
-		// root-only on some hosts) but the signature complete: privacy.
-		if out := run(silentButListeners, false, denied); !strings.Contains(out, "privacy") || strings.Contains(out, "failed") {
-			t.Fatalf("denied table + listeners visible + no other socket is the privacy policy: %q", out)
+	if os.Getuid() != 0 { // root reads a mode-0 file, so a denied table cannot be staged as root
+		out := run(false, denied)
+		if !strings.Contains(out, "privacy") || strings.Contains(out, "base") {
+			t.Fatalf("a denied table is the privacy fallback, whatever ss lists: %q", out)
 		}
-		// Signature incomplete: ss lists nothing at all (broken), or the
-		// table is readable (so its emptiness was real and ss should have
-		// had rows), or the table does not exist: all failures.
-		if out := run(silent, false, denied); !strings.Contains(out, "failed 0") {
-			t.Fatalf("ss listing no listeners either is a failure: %q", out)
-		}
-		if out := run(silentButListeners, false, readable); !strings.Contains(out, "failed 0") {
-			t.Fatalf("a readable table is not the privacy policy: %q", out)
-		}
-		if out := run(silentButListeners, false, absent); !strings.Contains(out, "failed 0") {
-			t.Fatalf("no table at all is not the privacy policy: %q", out)
+		if ok, known := verdict(out); ok || known {
+			t.Fatal("privacy is the one unknown")
 		}
 	}
-	fake := "#!/bin/sh\necho 'ESTAB 0 0 127.0.0.1:41000 127.0.0.1:8089 users:((\"sshd\",pid=1,fd=9))'\necho 'FIN-WAIT-2 0 0 127.0.0.1:8089 127.0.0.1:41000'\n"
-	out := run(fake, false, denied)
-	if !strings.Contains(out, "base dec") || !strings.Contains(out, "c 41000 "+strconv.Itoa(os.Getuid())+" ESTAB 127.0.0.1") || !strings.Contains(out, "s 41000 x FIN-WAIT-2 127.0.0.1") {
-		t.Fatalf("ss rows: %q", out)
+	if args, err := os.ReadFile(bin + "/ss-args"); err == nil {
+		for _, a := range strings.Split(strings.TrimSpace(string(args)), "\n") {
+			if a != "-Hltne sport = :8089" {
+				t.Fatalf("the script may only list the port's listeners, ran: ss %s", a)
+			}
+		}
 	}
-	if ok, known, reason := EstablishedOwner([]byte(out), 8089); ok || !known || !strings.Contains(reason, "another account") {
-		t.Fatalf("half-closed foreign acceptor via ss must refuse: %v %v %s", ok, known, reason)
+}
+
+// The script's hex path on a table holding the pm3 rows of 2026-11-21:
+// it prints each acceptor's inode and timer type, and the time-wait record
+// of a connection qBittorrent closed no longer refuses ours.
+func TestEstablishedScriptOrphanAcceptor(t *testing.T) {
+	dir := t.TempDir()
+	u := os.Getuid()
+	row := func(sl int, local, rem, st, tr string, uid, ino int) string {
+		return fmt.Sprintf("%4d: %s %s %s 00000000:00000000 %s:00000000 00000000 %5d        0 %d 1 0000000000000000 20 4 0 10 -1\n", sl, local, rem, st, tr, uid, ino)
+	}
+	table := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+		row(0, "0100007F:0EBC", "00000000:0000", "0A", "00", u, 305902) +
+		row(1, "0100007F:0EBC", "0100007F:9472", "05", "03", 0, 0) +
+		row(2, "0100007F:0EBC", "0100007F:9474", "06", "03", 0, 0) +
+		row(3, "0100007F:9472", "0100007F:0EBC", "08", "00", u, 50272357) +
+		row(4, "0100007F:0EBC", "0100007F:DFC0", "01", "02", u, 50272400) +
+		row(5, "0100007F:DFC0", "0100007F:0EBC", "01", "02", u, 50272401)
+	os.WriteFile(dir+"/tcp", []byte(table), 0o600)
+	cmd := exec.Command("sh")
+	cmd.Stdin = strings.NewReader(EstablishedScript(3772))
+	cmd.Env = append(os.Environ(), "PMSS_TCP_TABLES="+dir+"/tcp")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "s 9472 0 05 0100007F 0 03\n") || !strings.Contains(string(out), fmt.Sprintf("s DFC0 %d 01 0100007F 50272400 02\n", u)) {
+		t.Fatalf("acceptor rows without their inode and timer: %q", out)
+	}
+	if ok, known, reason := EstablishedOwner(out, 3772); !ok || !known {
+		t.Fatalf("pm3's rows refused: %v %v %s\n%s", ok, known, reason, out)
+	}
+}
+
+// The real script on this machine's kernel: a connection the listener has
+// not accept()ed yet is Pending (uid 0, inode 0, a live timer: 6.12, the
+// row the pm3 refusals of 2026-11-22/23 fit) or, on a kernel that lists it
+// under the listener's uid (the ubuntu-26.04 CI runner), ours already;
+// never a refusal. Accepted, it is ours.
+func TestEstablishedScriptAcceptQueue(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("as root the unaccepted row would pair as ours")
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	conn, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	out, stderr, code := runSh(t, EstablishedScript(port))
+	if code != 0 {
+		t.Fatalf("script: code %d err %q", code, stderr)
+	}
+	v := CheckEstablished([]byte(out), port)
+	if !v.Known {
+		t.Skipf("non-listening sockets not visible here: %q", out)
+	}
+	switch {
+	case v.OK:
+		t.Log("this kernel lists an unaccepted connection under the listener's uid")
+	case !v.Pending || !strings.HasPrefix(v.Shape, "state 01, inode 0, timer "):
+		t.Fatalf("unaccepted connection: %+v\n%s", v, out)
+	}
+	c, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	out, _, _ = runSh(t, EstablishedScript(port))
+	if v := CheckEstablished([]byte(out), port); !v.OK || v.Pending {
+		t.Fatalf("after accept(): %+v\n%s", v, out)
 	}
 }
 
@@ -1978,5 +2161,99 @@ func TestParseDuBounded(t *testing.T) {
 	}
 	if _, rest := ParseDu([]byte(sb.String())); rest != math.MaxInt64 {
 		t.Fatalf("rest %d, want saturation", rest)
+	}
+}
+
+// ListenerIdentity through the real listenIdentShell, with a stand-in ss
+// printing rows shaped as pm2's: the kernel's uid and cookie are read by
+// position, text in the owner-chosen cgroup path is never read, rows a
+// 127.0.0.1 dial does not reach do not count, and anything unclear is
+// not ListenOK.
+func TestListenerIdentity(t *testing.T) {
+	bin := t.TempDir()
+	os.WriteFile(bin+"/denied", nil, 0)
+	os.WriteFile(bin+"/readable", nil, 0o600)
+	tables := bin + "/denied"
+	run := func(rows string, rc int) Listener {
+		t.Helper()
+		os.WriteFile(bin+"/ss", []byte(fmt.Sprintf("#!/bin/sh\ncat <<'X'\n%sX\nexit %d\n", rows, rc)), 0o700)
+		cmd := exec.Command("sh")
+		cmd.Stdin = strings.NewReader(ListenerScript(4365))
+		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "PMSS_TCP_TABLES="+tables)
+		out, _ := cmd.Output()
+		return ListenerIdentity(out, 4365, 1000)
+	}
+	if os.Getuid() == 0 {
+		t.Skip("root reads a mode-0 file, so denied tables cannot be staged as root")
+	}
+	ours := "LISTEN 0 50 127.0.0.1:4365 0.0.0.0:* uid:1000 ino:16166 sk:4005 cgroup:/user.slice/user-1000.slice <->\n"
+	cases := []struct {
+		name   string
+		rows   string
+		rc     int
+		status ListenStatus
+	}{
+		{"ours", ours, 0, ListenOK},
+		{"ours and a 127.0.0.2 neighbour", ours + "LISTEN 0 50 127.0.0.2:4365 0.0.0.0:* uid:1001 ino:2 sk:a cgroup:/x\n", 0, ListenOK},
+		{"ours and a foreign v6 any", ours + "LISTEN 0 50 [::]:4365 [::]:* uid:1001 ino:2 sk:a cgroup:/x\n", 0, ListenAmbiguous},
+		{"ours on a lone v6 wildcard (may be v6-only)", "LISTEN 0 50 [::]:4365 [::]:* uid:1000 ino:16166 sk:4005 cgroup:/u\n", 0, ListenMalformed},
+		{"ours on the v4 wildcard", "LISTEN 0 50 0.0.0.0:4365 0.0.0.0:* uid:1000 ino:16166 sk:4005 cgroup:/u\n", 0, ListenMalformed},
+		{"ours on * (iproute2 6.1's dual-stack)", "LISTEN 0 50 *:4365 *:* uid:1000 ino:16166 sk:4005 cgroup:/u\n", 0, ListenMalformed},
+		{"a malformed cookie", "LISTEN 0 50 127.0.0.1:4365 0.0.0.0:* uid:1000 ino:16166 sk:zz cgroup:/u\n", 0, ListenMalformed},
+		{"a zero cookie", "LISTEN 0 50 127.0.0.1:4365 0.0.0.0:* uid:1000 ino:16166 sk:0 cgroup:/u\n", 0, ListenMalformed},
+		{"a cookie past 64 bits", "LISTEN 0 50 127.0.0.1:4365 0.0.0.0:* uid:1000 ino:16166 sk:10000000000000000 cgroup:/u\n", 0, ListenMalformed},
+		{"ours scoped to an interface", "LISTEN 0 50 127.0.0.1%lo:4365 0.0.0.0:* uid:1000 ino:16166 sk:4005 cgroup:/u\n", 0, ListenMalformed},
+		{"ours and a scoped competitor", ours + "LISTEN 0 50 127.0.0.1%lo:4365 0.0.0.0:* uid:1001 ino:2 sk:a cgroup:/x\n", 0, ListenAmbiguous},
+		{"a row without the inet-diag field (ss's /proc path)", "LISTEN 0 50 127.0.0.1:4365 0.0.0.0:* uid:1000 ino:16166 sk:4005\n", 0, ListenUnavailable},
+		{"a forged ours row on its own line behind a foreign one", "LISTEN 0 50 127.0.0.1:4365 0.0.0.0:* uid:1001 ino:2 sk:a cgroup:/x\nLISTEN 0 50 127.0.0.1:4365 0.0.0.0:* uid:1000 ino:3 sk:b cgroup:/y\n", 0, ListenAmbiguous},
+		{"foreign", "LISTEN 0 50 127.0.0.1:4365 0.0.0.0:* uid:1001 ino:2 sk:a cgroup:/x\n", 0, ListenForeign},
+		{"root, uid left out", "LISTEN 0 50 0.0.0.0:4365 0.0.0.0:* ino:1 sk:9 cgroup:/system.slice\n", 0, ListenForeign},
+		{"forged uid in the cgroup", "LISTEN 0 50 127.0.0.1:4365 0.0.0.0:* uid:1001 ino:2 sk:a cgroup:/x uid:1000 ino:3 sk:b\n", 0, ListenForeign},
+		{"forged row behind a root one", "LISTEN 0 50 127.0.0.1:4365 0.0.0.0:* ino:2 sk:a cgroup:/LISTEN 0 50 127.0.0.1:4365 0.0.0.0:* uid:1000 ino:3 sk:b\n", 0, ListenForeign},
+		{"no ino after uid", "LISTEN 0 50 127.0.0.1:4365 0.0.0.0:* uid:1000 cgroup:/x\n", 0, ListenUnavailable},
+		{"no cookie", "LISTEN 0 50 127.0.0.1:4365 0.0.0.0:* uid:1000 ino:16166 cgroup:/x\n", 0, ListenNoCookie},
+		{"ss failed", ours, 1, ListenUnavailable},
+		{"nothing", "", 0, ListenNone},
+	}
+	for _, c := range cases {
+		got := run(c.rows, c.rc)
+		if got.Status != c.status {
+			t.Errorf("%s: status %d, want %d (%+v)", c.name, got.Status, c.status, got)
+		}
+	}
+	if got := run(ours, 0); got.Cookie != "4005" || got.UID != 1000 {
+		t.Fatalf("ours: %+v", got)
+	}
+	// Readable tables: ss could have filled the rows from them, not from
+	// the kernel's socket diagnostics, so nothing is trusted.
+	tables = bin + "/readable"
+	if got := run(ours, 0); got.Status != ListenUnavailable {
+		t.Fatalf("readable tables: %+v", got)
+	}
+	// An output cut off before its end.
+	if got := ListenerIdentity([]byte("lrc 0\nltab denied\nl 4365 1000 4005 127.0.0.1\n"), 4365, 1000); got.Status != ListenMalformed {
+		t.Fatalf("incomplete: %+v", got)
+	}
+}
+
+// The listener gate's ss branch reads the kernel's uid by position: a
+// forged "uid:" in a foreign listener's cgroup text, or a row without the
+// fields, never reads as ours.
+func TestListenViaSSKernelUID(t *testing.T) {
+	bin := t.TempDir()
+	rows := "LISTEN 0 50 127.0.0.1:4365 0.0.0.0:* uid:1000 ino:16166 sk:4005 cgroup:/u\n" +
+		"LISTEN 0 50 127.0.0.1:5000 0.0.0.0:* uid:1001 ino:2 sk:a cgroup:/x uid:1000 ino:3 sk:b\n" +
+		"LISTEN 0 50 0.0.0.0:22 0.0.0.0:* ino:1 sk:9 cgroup:/system.slice/ssh.service\n" +
+		"LISTEN 0 50 127.0.0.1:6000 0.0.0.0:* users:((\"qbittorrent-nox\",pid=1,fd=3))\n"
+	os.WriteFile(bin+"/ss", []byte("#!/bin/sh\ncat <<'X'\n"+rows+"X\n"), 0o700)
+	cmd := exec.Command("sh", "-c", listenViaSS)
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls, known := parseListeners(string(out))
+	if !known || ls[4365] != 1000 || ls[5000] != 1001 || ls[22] != 0 || ls[6000] != unknownOwner {
+		t.Fatalf("listeners %v (known %v) from:\n%s", ls, known, out)
 	}
 }

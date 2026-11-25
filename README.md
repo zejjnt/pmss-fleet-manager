@@ -24,6 +24,9 @@ card's title line and in its own table column), host CPU model
 (and hardware encoder, e.g. Intel QSV on N100 hosts), qBittorrent version with
 an update flag, and plan tags. Headline tiles for total storage, upload,
 aggregate bandwidth, torrents, containers, next renewal and monthly cost.
+A search box above the boxes narrows both views by name, host, type, plan or
+CPU (every word must match), and a status choice shows only the online,
+degraded or offline ones; the tiles stay fleet-wide.
 
 **Torrents.** Every seedbox's torrents in one table, busiest first, with
 the same columns as the per-box tab (name, size, progress, rates, lifetime
@@ -50,7 +53,9 @@ for you, and nothing is moved.
 
 **Per box.**
 
-- Overview: disk, upload with limit/bonus/throttle state, bandwidth, CPU/RAM
+- Overview: disk with PMSS's two bonus figures (`~/.bonus`, the applied Free
+  Bonus Disk percent, and `~/.bonusQuota`, additional disk GiB already in the
+  quota), upload with limit/bonus/throttle state, bandwidth, CPU/RAM
   (your slice against its quota and as a share of the whole host), client,
   incoming connectivity and listen port, autostart status, plan and billing.
 - Traffic: daily upload/download bars for the rolling 30 days PMSS tracks.
@@ -81,7 +86,14 @@ for you, and nothing is moved.
   stop / start / remove (with or without the files) per torrent; stop all /
   start all; and start / stop / restart of the client.
 - Containers: rootless Docker containers with CPU and memory, start / stop /
-  restart.
+  restart, and the daemon's storage driver, read again on every poll. The two
+  slow fallbacks, `fuse-overlayfs` (a supported rootless backend, where
+  `overlay2` is unavailable) and `vfs`, get a note in the tab saying what they
+  cost; every other driver, the containerd image store's `overlayfs` included,
+  says nothing. Neither is broken, and the note links Docker's storage driver
+  documentation instead of telling anyone to switch: a change makes the
+  existing containers, their writable layers and the old driver's images
+  inaccessible.
 - Transfers: copy or move a directory to another of your boxes, into a new
   directory or an existing one (keeping the files already there, or
   replacing those that differ), straight from box to box with rsync over
@@ -119,8 +131,13 @@ for you, and nothing is moved.
 **qBittorrent lifecycle.** Install or update `~/bin/qbittorrent-nox` from the
 [userdocs static build](https://github.com/userdocs/qbittorrent-nox-static)
 (URL configurable). The download's sha256 is checked against the digest
-GitHub publishes for the release asset (any GitHub release URL; other
-sources install unverified and say so), then an ELF and `--version` check
+GitHub publishes for the release asset (any GitHub release URL), or against
+one you add to the URL as `#sha256=<64 hex digits>` (a mirror, a private
+build). A URL other than the default with neither is refused; the default
+installs unverified, and says so, only when GitHub's API cannot be
+reached (a timeout, no connection, a server error, a confirmed rate
+limit), not when it answers without a digest for the build or fails its
+certificate check. Then an ELF and `--version` check
 runs before the binary is swapped in atomically. The dashboard checks the latest GitHub release every
 six hours and flags boxes that are behind or that need a restart to pick up a
 new binary. "Set up autostart" writes a `~/bin/qbt-start` screen launcher and
@@ -164,10 +181,12 @@ on demand. Manual plan and renewal values on a box take precedence, and a
 typed renewal date does not follow the next billing cycle. Only Active and Suspended
 services count towards costs and renewal alerts; any other status (Cancelled,
 Terminated, Pending, Fraud, Completed) stays listed but counts towards
-neither. The Services table in settings has a toggle per status in the feed:
-switch one off (Cancelled, say) and its rows are left out of the table. That
-is a view choice remembered by the browser; costs, alerts and box matching
-are unaffected.
+neither. The services are listed on their own **Services** page (in the
+sidebar once a key is set), with a search box (product, login, status, box
+and so on; every word must match), a status choice (all, or one status, each
+with its count) and a box choice (all, with a box in this dashboard, or not
+added here). The two choices are remembered by the browser, the search is
+not; costs, alerts and box matching are unaffected.
 
 **Plan I/O and CPU priority.** Every Pulsed Media plan has an I/O priority
 and a CPU priority, weights on systemd's scale (Archive below 100, Standard
@@ -216,7 +235,7 @@ write). A host is submitted once, then again when these facts change, after
 ten minutes; the receipts are kept in the database, so a restart posts
 nothing. The check runs after a box's quarter-hourly inventory (asking the
 catalogue only while a host is due), every six hours, and on demand. The
-settings page lists each host's standing (submitted and when, due, skipped,
+settings dialog's pmdb.fyi section lists each host's standing (submitted and when, due, skipped,
 or the error) with a link to its catalogue page. Off by default; untick
 the box to stop it. What is submitted is what each box reports about
 itself: turning this on trusts your boxes' probe output under your
@@ -253,8 +272,9 @@ mkdir -p -m 700 ~/.config/pmss-fleet-manager
 where every user on the machine can read it.
 
 Flags, or the matching environment variables `PMSS_LISTEN`, `PMSS_DATA`,
-`PMSS_AUTH`, `PMSS_AUTH_FILE`, `PMSS_SSH_KEY`, `PMSS_MONITOR_ONLY`, `PMSS_LOG`,
-`PMSS_ALLOWED_HOSTS`, `PMSS_BASE_PATH`, `PMSS_SECRET_FILE`,
+`PMSS_AUTH`, `PMSS_AUTH_FILE`, `PMSS_SSH_KEY`, `PMSS_SSH_TIMEOUT`,
+`PMSS_MONITOR_ONLY`, `PMSS_LOG`,
+`PMSS_ALLOWED_HOSTS`, `PMSS_BASE_PATH`, `PMSS_FRAME_ANCESTORS`, `PMSS_SECRET_FILE`,
 `PMSS_SECRET_PREVIOUS_FILE`,
 `PMSS_FORGET_ENCRYPTED_CREDENTIALS`; `PMSS_SECRET` and
 `PMSS_SECRET_PREVIOUS` exist only as environment variables:
@@ -266,10 +286,12 @@ Flags, or the matching environment variables `PMSS_LISTEN`, `PMSS_DATA`,
 | `-auth` | none | HTTP basic auth as `user:password`; set it if you bind to a non-loopback address |
 | `-auth-file` | none | file holding that login as `user:password` (a container secret, say); one trailing line ending is ignored and nothing else, so a password may end in a space. A configured file that is missing, empty or not `user:password` stops the start. Set this or `-auth` / `PMSS_AUTH`, not both |
 | `-ssh-key` | none | private key file tried for every box without a key path of its own, before `~/.ssh/id_*`; a box's own key path always wins |
+| `-ssh-timeout` | `45s` | how long an SSH connection may take to come up, and how long the detection probe and the poll's probe may run, e.g. `90s` or `2m`. Raise it for a box too busy to answer in time: the covered steps then fail with `context deadline exceeded` and the dashboard shows the box as degraded. Other SSH steps keep their own deadlines: the liveness check on an already open connection stays at 10 s, and rTorrent's detached transport at 20 s. Capped at `24h`. Applies to every box, not one. Detection in the add wizard gets a budget of twice this plus 45 s, so a box set to `2m` can actually be added |
 | `-monitor-only` | off | refuse the web UI's actions on the boxes (`PMSS_MONITOR_ONLY=1`): torrent, client, discovery, container, transfer and password actions answer 403 and their controls are hidden; monitoring runs as usual. Adding, editing and removing boxes, alerts, settings, refresh, du and log reads still work. It limits this interface, not the SSH keys it holds: see *Security and hardening* |
 | `-log` | `info` | `debug`, `info`, `warn`, `error` |
 | `-allowed-hosts` | none | extra Host header names to serve, comma-separated, e.g. the name a reverse proxy uses; the listen addresses and localhost are always allowed, and on a wildcard bind (`0.0.0.0`, `::`) so is any IP address |
 | `-base-path` | none | URL prefix when a reverse proxy serves the dashboard under a sub-path and forwards it unchanged, e.g. `/fleet` (then open `https://proxy/fleet/`); leave unset if the proxy strips the prefix before forwarding |
+| `-frame-ancestors` | none | origins allowed to embed the dashboard in a frame, comma-separated, e.g. `https://homeassistant.local:8123` (an origin only: scheme, host and optional port; prefer a DNS name, because browsers are not required to match an IP literal). Unset keeps the default refusal `frame-ancestors 'none'` and `X-Frame-Options: DENY`; once set, the CSP names those origins and keeps `'self'`, so the dashboard can also be framed by its own origin, and `X-Frame-Options` is dropped, because it cannot carry more than one ancestor. Home Assistant shows apps in an iframe, so its app wrapper needs this. A listed origin can frame the dashboard and so present its controls to its users: list only a parent you trust not to mislead them into acting on the boxes |
 | `-secret-file` | none | file holding the secret that encrypts the stored credentials, or set `PMSS_SECRET` to the secret itself; see *Encrypting stored credentials* below. Unset keeps them in plain text |
 | `-previous-secret-file` | none | when changing or removing the secret: file holding the one the credentials are encrypted with now, or set `PMSS_SECRET_PREVIOUS`; for one start |
 | `-forget-encrypted-credentials` | off | after losing the secret: remove every stored credential that does not decrypt, then start |
@@ -323,6 +345,22 @@ openssl rand -base64 32 > /etc/pmss-fleet-manager.secret && chmod 600 /etc/pmss-
   a credential there that is exactly shaped like this dashboard's
   ciphertext is refused rather than sent to a box as a password. Nothing
   changes in the dashboard.
+- **A box's credentials are tied to that box.** From 1.24 its SSH
+  password, WebUI password and start command are encrypted together with
+  the box's ID, host, port and user. A copy of the database edited by
+  someone without the secret (a box pointed at their own server, or one
+  box's password moved onto another) then does not decrypt: the dashboard
+  refuses to start on it, and a restore refuses the file, rather than
+  sending the password to that server. Editing a box in the dashboard
+  re-encrypts what it keeps for the new endpoint. The pinned host key is
+  not part of it. The first start of 1.24 converts the existing
+  credentials in place. Someone who cannot forge a ciphertext could still
+  write plain text in its place (their own start command or download
+  link), which the dashboard reads as left by a build without the secret;
+  a restore refuses that too (below). It covers the credentials only: the
+  rest of a backup, such as a box's name or a key-based box's host, is
+  restored as the file has it, so keep backups where only you can write
+  them, as well as read them.
 - **Starting without the secret, or with a different one, is refused** with
   a log line saying so, or naming the first credential it could not read.
   The pollers would otherwise present ciphertext to your boxes as the
@@ -346,6 +384,11 @@ openssl rand -base64 32 > /etc/pmss-fleet-manager.secret && chmod 600 /etc/pmss-
   start, a forgotten download URL the default build). It is also the way
   through a damaged marker: whatever still decrypts with the configured
   secret is kept. Unset it afterwards.
+- **Do not roll back to a release before 1.24 with an encrypted
+  database once 1.24 has run with the secret.** Older releases do not
+  know the new format and refuse to start ("written by a newer version").
+  Restore a backup taken before the upgrade instead, or switch encryption
+  off first as described next.
 - **Do not roll back to a release before 1.9 with an encrypted
   database.** An older build knows nothing about the encryption and would
   present the ciphertext to your boxes as the password. Switch encryption
@@ -417,8 +460,42 @@ To restore, stop the dashboard and run:
   database untouched. If the secret is truly lost, `-skip-secret-check`
   restores anyway, and the first start then needs
   `-forget-encrypted-credentials` (the forms ask for the passwords again).
-  A plain-text backup restored with a secret configured is encrypted on
-  the spot.
+  A plain-text backup restored with a secret configured (and
+  `-accept-plain-credentials`, below) is encrypted on the spot.
+- **It refuses a file whose box credentials were changed outside the
+  dashboard**, such as a box's host edited in the backup by someone
+  without the secret, so the password never reaches their server
+  (*Encrypting stored credentials*).
+- **It refuses plain text where a credential should be encrypted**: in a
+  backup that is encrypted (even with its encryption markers removed),
+  and in any backup restored with a secret configured. A backup of an
+  encrypted dashboard never holds it, so the file was altered: someone
+  without the secret could have written their own start command or
+  download link, which would run on your box. A plain-text backup you
+  made yourself, restored with a secret to encrypt it, needs
+  `-accept-plain-credentials`. Without a secret, a plain-text backup
+  restores as before.
+- **It refuses a file with triggers, views or virtual tables**, which
+  this dashboard never creates, and **it never installs the file's
+  schema**: the rows are copied into a fresh database with this
+  version's tables, so a foreign key, default or constraint someone added
+  to the backup cannot rewrite a row during the restore or afterwards.
+- **These checks run in `restore`, with the server's secret.** Give it
+  the same secret the server starts with: without one, an encrypted
+  backup stripped down to plain text looks like a plain-text backup. A
+  database copied into the data directory by hand is not checked at all.
+- **A backup holding box credentials encrypted before 1.24 needs
+  `-old-credentials keep` or `drop`** (any encrypted backup made by an
+  older release that has saved box passwords). Those credentials are not
+  yet tied to their box, so nothing
+  can tell whether someone who could write the file pointed a box
+  elsewhere. `keep` restores them as the file has them (only for a file
+  that has been where nobody else could change it); `drop` restores
+  everything except those box credentials, and the edit forms ask for
+  them again. The check needs no secret, so `-skip-secret-check` does
+  not skip it. Backups taken with 1.24 or later need neither, and never
+  hold such credentials: refused on one of those, the file was altered.
+  Changing the secret retires every older backup's ciphertext for good.
 - **The database it replaces is kept** beside it as
   `pmss-fleet-manager.db.before-restore-<UTC time>`, so a restore is
   undone by restoring that file. Delete it when you no longer need it: it
@@ -621,7 +698,7 @@ A complete unit, `~/.config/containers/systemd/pmss-fleet-manager.container`:
 Description=PMSS Fleet Manager
 
 [Container]
-Image=ghcr.io/alteredparadox/pmss-fleet-manager:1.22
+Image=ghcr.io/alteredparadox/pmss-fleet-manager:1.25
 ContainerName=pmss-fleet-manager
 PublishPort=127.0.0.1:8080:8080
 Volume=pmss-fleet-data:/data
@@ -717,9 +794,10 @@ daemon, so it is not dialed. A loopback TCP endpoint
 its own and on a shared host every tenant can reach the same loopback port:
 anyone on the box could then drive your rTorrent. The dashboard checks that
 the port is owned by your account before it connects, which keeps it from
-talking to an impostor (on hosts whose socket-table privacy hides
-established sockets this falls back to the listener check described under
-qBittorrent access, with its narrow release-and-rebind window), but it
+talking to an impostor (on hosts whose socket-table privacy keeps the
+socket tables from your account it does not connect at all, unless you
+allow the listener check alone for that box, as described under
+qBittorrent access), but it
 cannot keep others from talking to your rTorrent. Keep the unix socket
 unless the host isolates loopback between tenants. The client is PMSS's own, started by the panel's watchdog, so there is no
 install, start or stop for it here; the tenant's `~/.rtorrentDisable`
@@ -1159,14 +1237,35 @@ These are the design decisions that came out of it.
   stop, pause or resume; and after every new tunnel connection, before a
   byte is written, the established sockets on that port are checked to be
   yours too, so a co-tenant who grabs the port between the check and the
-  connect gets the connection closed, not the credentials (on hosts whose
-  socket-table privacy hides established sockets, the listener check is
-  what applies). One login attempt runs at a time per box and its
+  connect gets the connection closed, not the credentials. One login attempt runs at a time per box and its
   outcome is shared with every request that was waiting on it, so a burst of
   actions sends the credentials once. A rejected login is held until the
   credentials change or the client is restarted from the dashboard, and a
   ban is held 65 minutes, so a bad password cannot walk the box's loopback
   into qBittorrent's IP ban.
+- **Hosts that hide their socket tables.** The after-connect check reads
+  `/proc/net/tcp`. Where Pulsed Media's socket-table privacy keeps it from
+  your account (also on hosts where PMSS's `ss` filter did not load, PMSS
+  #1303), the dashboard checks the **listening** socket instead, which
+  privacy leaves visible: just before connecting and again just after
+  (before a byte is sent), `ss` must report exactly one listener a
+  connection to 127.0.0.1 can reach, owned by your account (the kernel's
+  uid), with the same socket cookie both times. Nothing else can bind that
+  address while it is held, so the connection reached your own client. A
+  changed socket (the client restarted, or something else took the port)
+  or a foreign one refuses, with no fallback.
+- **Listener-only, per box, off by default.** Only for a box whose `ss`
+  reports the listener's owner but not its socket cookie: the card then
+  says **WebUI verification blocked by host socket privacy · review**, and
+  one click opens the box's *verification* page, which explains the
+  trade-off and lets you allow the owner check alone for that box. What it
+  risks: if your client stops, a co-tenant watching for that moment could
+  take the port between the check and the connection and receive your
+  WebUI login, and with it run commands as your account through the
+  client's settings. A box with it allowed carries a **listener-only** tag
+  (orange while a connection relies on it). Moving the box to another
+  host, port or account, or replacing its host key, turns it off. A box
+  that reports no owner at all stays blocked.
 - **Host keys.** Trust on first use, pinned to host and port. A supplied key
   never silently replaces a pin; a host or port change, or "forget the pinned
   SSH host key" after a reinstall, clears it. Saved SSH and WebUI passwords
@@ -1306,7 +1405,8 @@ These are the design decisions that came out of it.
   other tabs are told to refresh, so one tab never reverts another.
 - **Scripts on the box** run as your user and are embedded in the binary
   (documented in `internal/collect/qbtinstall.go`). Install verifies the
-  download's sha256 against the GitHub release digest (fetched by the
+  download's sha256 against a `#sha256=` pin on the URL or the GitHub
+  release digest (refusing a non-default URL with neither; the digest is fetched by the
   dashboard host, compared on the box, so a swapped file on either path
   fails), then the ELF magic and `--version` output, before swapping the
   binary in atomically;
@@ -1400,7 +1500,7 @@ every PR and `make license-headers` stamps any new file.
 
 ## Status
 
-1.22.1 is the current release. The code was written against five real Pulsed
+1.26.0 is the current release. The code was written against five real Pulsed
 Media boxes (KVM, Dragon-R, Mesitorvi N100, M1000) running PMSS with
 qBittorrent 5.2.x and 5.3.x and reviewed as described under *Security and hardening*.
 Other setups should work but have not been tried. Issues and pull requests
@@ -1411,6 +1511,208 @@ checksums, and a matching container image on GHCR.
 
 Newest first; each release's full notes are on the
 [releases page](https://github.com/AlteredParadox/pmss-fleet-manager/releases).
+
+**1.26.0**
+
+- **Fixed: an occasional "accepted by another account (uid 0)" refusal**
+  of the qBittorrent connection, a few times a day on a busy box (#237). The
+  kernel can list a socket with no owner yet, one not yet taken with
+  `accept()` or one still closing, as uid 0 with no inode, so it looked
+  like a root-owned one. On the box that showed it, it was a closing
+  socket (FIN_WAIT1). Such a socket is now read again for up to about
+  1.5 s, nothing sent
+  meanwhile, and judged once it has an owner; one that never gets one, or
+  gets someone else's, is still refused. The refusal names the socket's
+  state, inode and timer.
+- **The qBittorrent alert can wait for a second failed poll**
+  (*Settings → qbittorrent → client down alert*). It covers both "Web API
+  not responding" and "qbittorrent-nox is not running". The default stays
+  the first failed poll; "after 2 failed polls in a row" lets one slow
+  answer pass. A WebUI port held by another account is still raised at
+  once. Setting key `qbt_alert_polls` (1 or 2) (#237).
+
+**1.25.1**
+
+- **The sidebar folds away** (#235, by vasilvestre). A `«` button in the
+  sidebar's top row hides it and gives its 220px back to the page, for a
+  phone or the dashboard inside a Home Assistant panel; a `☰` button in the
+  top-left corner brings it back. The choice is kept in this browser
+  (`pfm.navCollapsed` in local storage), across reloads and new tabs, and
+  is restored on load without waiting for the API. Keyboard focus moves to
+  whichever button is shown.
+
+**1.25.0**
+
+- **Fixed: saving settings failed with a qBittorrent download URL saved
+  before 1.24** (#233). 1.24.0 accepted no `#` fragment in that URL other than a
+  `#sha256=` pin, and checked the stored URL on every save, so a URL copied
+  with a fragment from a GitHub releases page made any settings change fail.
+  Other fragments are accepted again (they are never sent, and are ignored),
+  and the URL is checked only when it is changed. Note that a releases
+  *page* is not a download: install wants the asset itself, e.g.
+  `https://github.com/userdocs/qbittorrent-nox-static/releases/download/release-5.1.4_v1.2.20/x86_64-qbittorrent-nox`,
+  whose sha256 GitHub publishes.
+- **Services has its own page, with search and filters** (#229, Discord
+  request). The Services table moved from the bottom of Settings to a
+  *services* page in the sidebar (shown once a Pulsed Media API key is
+  set), with a text search, a status choice and a choice between services
+  with a box in this dashboard and those not added here, each with its
+  count. It replaces the per-status toggles, which only appeared once the
+  feed held two statuses; a status hidden with them is listed again.
+- **Settings is a dialog** (#232). A *settings* button at the bottom of the
+  sidebar opens it over whatever page you are on, with a section list
+  (general, polling and alerts, Pulsed Media, plan priorities, pmdb.fyi,
+  qBittorrent, about) instead of one long page. Changes are a draft until
+  *save*; *cancel*, Escape or a click outside asks before dropping them,
+  and a theme preview reverts. `#/settings` (or `#/settings/<section>`)
+  still opens it. On a phone it fills the screen.
+- **`-frame-ancestors` / `PMSS_FRAME_ANCESTORS`** (#231, by vasilvestre,
+  issue #230): origins allowed to show the dashboard in a frame, for a
+  wrapper such as a Home Assistant app. Unset (the default) keeps the
+  refusal of every frame. Set, the CSP allows the dashboard's own origin and
+  the listed ones, and `X-Frame-Options` is dropped (it cannot name more
+  than one). Each value must be an origin (http or https, a DNS name or
+  IPv4 address, an optional port); an invalid one stops the start before
+  the database is opened. List only a parent you trust. Embedding under
+  Home Assistant's ingress was confirmed after the release by vasilvestre on Home
+  Assistant OS (issue #230). Reached over ingress, the dashboard runs
+  without its own `-auth` (Home Assistant signs the user in), so do not
+  also expose that unauthenticated port directly.
+
+**1.24.0**
+
+- **Upgrade notes.** With credential encryption on, the first start of
+  1.24 re-encrypts every saved box credential in a new format, and
+  **releases before 1.24 then refuse the database**: take a backup before
+  upgrading if you may roll back. **Restoring a backup that holds box
+  credentials encrypted before 1.24 needs `-old-credentials`**: `keep`
+  only if nobody else could have changed the file, otherwise `drop` and
+  enter those passwords again. **`-accept-plain-credentials`** is only for
+  a plain-text backup you made yourself and now restore with a secret
+  configured; don't use it to override unexpected plain text in an
+  encrypted backup (both below). **A custom qBittorrent download URL now needs a sha256**
+  (below). The default SSH connect timeout is now 45 s (was 15 to 25 s),
+  so an unreachable box takes longer to show as down; `-ssh-timeout`
+  sets it.
+- **Saved box credentials are tied to their box** (#222, Codex audit of
+  1.23.0). With credential encryption on, an encrypted backup edited by
+  someone without the secret could point a box at their own server: the
+  restore accepted it, and the next poll sent them the saved password.
+  Each box's SSH password, WebUI password and start command are now
+  encrypted together with its ID, host, port and user, so such a file is
+  refused. The first start converts existing credentials in place. **After
+  that, releases before 1.24 refuse the database**: keep a backup from
+  before the upgrade if you may roll back. **Restoring a backup that holds
+  box credentials encrypted before 1.24 needs `-old-credentials keep`**
+  (only if nobody else could have changed the file) **or
+  `-old-credentials drop`** (re-enter those passwords).
+  Restore also refuses plain text where an encrypted credential belongs
+  (someone without the secret could have written their own start command
+  or download link there); **restoring a plain-text backup you made
+  yourself with a secret configured now needs
+  `-accept-plain-credentials`**; don't use it to override unexpected plain
+  text in an encrypted backup. Restore also never
+  installs a backup's database schema: the rows are copied into a fresh
+  database with this version's tables, and a file with triggers, views or
+  virtual tables is refused.
+- **Boxes with the same name read apart everywhere** (#227). Where a box is
+  named away from its own page (the alerts list, the fleet torrents list
+  and its notes, the Services table, the password panel and its
+  confirmation, and the remove, delete-files, autostart and listener-only
+  confirmations), it is shown as *name — user@host*, with *:port* when it
+  is not 22, as the transfer forms have since 1.21. A fleet with many
+  boxes named alike (often the account name on each machine) no longer
+  shows one bare name for all of them. The torrents filter matches the
+  user and host too.
+- **A custom qBittorrent download URL needs a sha256** (#224, Codex audit
+  of 1.23.0). Install used to go ahead unverified when the URL was not a
+  GitHub release asset. Now any URL other than the default needs a digest:
+  GitHub's for a release asset, or yours, added as `#sha256=<digest>` to
+  the URL in settings. **If you use a mirror or a private build, add its
+  digest before the next install or update.**
+- The security headers (CSP, `X-Frame-Options`, `nosniff`, referrer
+  policy) are now sent on the Host-check, login and throttle refusals too
+  (#224).
+- **`-ssh-timeout` / `PMSS_SSH_TIMEOUT`** (#223, by vasilvestre): one
+  value, 45 s by default, for an SSH connection to come up and for the
+  detection and poll probes to run, for boxes too busy to answer in time.
+  The add wizard's detection gets twice that plus 45 s.
+- **The Containers tab shows the docker storage driver** (#225, by
+  vasilvestre), read on every poll, with a short note on what the slow
+  fallbacks (`fuse-overlayfs`, `vfs`) cost. No alert, and no advice to
+  switch.
+- **The disk panel shows PMSS's disk bonus** (#226, by vasilvestre): the
+  applied Free Bonus Disk percent (`~/.bonus`) and, where PMSS wrote one,
+  the additional disk already included in the quota (`~/.bonusQuota`), as
+  two separate figures.
+
+**1.23.0**
+
+- **Boxes that hide their socket tables are verified again, without an
+  opt-in** (#219). Before sending your WebUI login, the dashboard checks
+  that the connection reached your own client. Where Pulsed Media's
+  socket-table privacy keeps `/proc/net/tcp` from your account (also on
+  hosts where its `ss` filter did not load, PMSS #1303), it now checks the
+  listening socket instead: just before connecting and just after (before a
+  byte is sent), `ss` must report exactly one listener on 127.0.0.1 owned
+  by your account with the same socket cookie. A changed or foreign
+  listener refuses, with no fallback. Checked on kernel 6.1: a listener
+  swapped in between the two checks received zero bytes.
+- **Action needed on privacy hosts: qBittorrent's WebUI (and rTorrent's
+  SCGI over TCP) must listen on 127.0.0.1.** The check only accepts a
+  listener bound to exactly 127.0.0.1 (PMSS's default for qBittorrent). qBittorrent's own default is all addresses; a client
+  installed that way is refused on such a host, with a message saying so.
+  Set qBittorrent's WebUI address to 127.0.0.1.
+- **Listener-only, a per-box opt-in, off by default** (#218). Only for a
+  box whose `ss` reports the listener's owner but not its socket cookie;
+  the box's card then says *WebUI verification blocked by host socket
+  privacy · review*, and its new *verification* page explains the risk and
+  holds the switch. **What it risks:** if your client stops, a co-tenant
+  watching for that moment could take the port and receive your WebUI
+  login, and with it run commands as your account through the client's
+  settings. A box with it on carries a *listener-only* tag. Moving the box,
+  or replacing its host key, turns it off; turning it off closes the
+  connections made under it.
+- **Upgrade notes.** Boxes that used to drop to the port-owner check
+  silently on privacy hosts are now verified by the listener check instead.
+  A box whose `ss` cannot report the listener's owner at all is now
+  **blocked** rather than connected unverified. On hosts where PMSS's `ss`
+  filter did not load (PMSS #1303), qBittorrent (and rTorrent over TCP)
+  was refused on every connection before; it connects again when it listens
+  on exactly 127.0.0.1 and `ss` reports the listener's owner and socket
+  cookie (the same rule as on other privacy hosts; rTorrent's Unix socket
+  was never affected).
+- **The port-owner check on privacy hosts no longer trusts `ss -p`**
+  (#219). It matched sockets to processes by inode number, a wrapping
+  counter, so a co-tenant squatting a port could in principle have been
+  labelled as you; it now uses the owner uid the kernel reports.
+- **Fixed: repeated "qBittorrent not responding" alerts** (#217). When
+  qBittorrent closed an idle connection, the kernel's leftover record of it
+  (listed as uid 0) made the next connection's check refuse for up to a
+  minute. Those records are now recognised (inode 0 and the time-wait
+  timer); a live socket of another account still refuses.
+
+**1.22.3**
+
+- **Search and status filter on the fleet overview**, for fleets too big to
+  scan (#215). A search box above the cards and the table narrows both by
+  name, host, type, plan, CPU model or status (every word must match, any
+  case), and status buttons with counts show only the online, degraded or
+  offline boxes. "showing N of M boxes · clear" says when boxes are hidden;
+  the headline tiles stay fleet-wide. The filter is kept when you open a box
+  and come back, not across a reload.
+- Search and filter boxes keep the caret, the page's scroll position and
+  an input method's composition when a poll redraws the page; the torrents
+  and log filters lost focus mid-typing before (#215).
+
+**1.22.2**
+
+- Dependency updates only: golang.org/x/crypto 0.59.0 (#211) with the
+  third-party notices regenerated to match (#213), a refreshed
+  golang:1.27-alpine build image (#209), ESLint 10.15.0 for the frontend
+  lint (#210, and the `minimatch` override it made unnecessary is gone,
+  #213), and the workflows' actions/setup-go 7.1.0 and
+  sonarqube-scan-action 8.5.0 (#212). No behaviour changes.
 
 **1.22.1**
 

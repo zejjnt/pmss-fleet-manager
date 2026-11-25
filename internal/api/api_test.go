@@ -62,7 +62,7 @@ func newTestServerWith(t *testing.T, auth, basePath string) (*Server, *store.Sto
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Stop)
-	return New(st, m, auth, basePath), st
+	return New(st, m, auth, basePath, nil), st
 }
 
 // put edits a box the way the page does: with the record's current
@@ -218,8 +218,10 @@ func TestHostAllowList(t *testing.T) {
 	if rr.Code != 421 {
 		t.Fatalf("license with bad host: %d", rr.Code)
 	}
-	if rr.Header().Get("Content-Security-Policy") != "" {
-		t.Fatal("rejected request should not carry app headers")
+	// The refusal still carries the security headers (Codex audit of
+	// 1.23.0: an error page is a page too).
+	if rr.Header().Get("Content-Security-Policy") != csp+"; frame-ancestors 'none'" || rr.Header().Get("X-Frame-Options") != "DENY" || rr.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("rejected request headers: %v", rr.Header())
 	}
 	// A specific bind lists its hosts, so an IP literal not among them is refused.
 	req = httptest.NewRequest("GET", "/api/state", nil)
@@ -666,6 +668,72 @@ func TestAppWatch(t *testing.T) {
 	}
 }
 
+// The listener-only opt-in: stated explicitly, for the revision the page
+// was drawn from, persisted, in the box's state, and changeable in
+// monitor-only mode (it changes nothing on a box). Consent from a page
+// drawn before an edit (which may have moved the box) is refused.
+func TestSetVerification(t *testing.T) {
+	s, st := newTestServer(t)
+	ctx := context.Background()
+	if err := s.m.AddBox(ctx, &store.Box{Name: "y", Host: "y.example", User: "u", Port: 22, Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+	boxes, _ := st.ListBoxes(ctx)
+	id := boxes[0].ID
+	rev := boxes[0].Revision
+	url := func(r int64) string { return fmt.Sprintf("/api/boxes/%d/verification?rev=%d", id, r) }
+	hdr := map[string]string{"Origin": "http://dash.local:8080", "Content-Type": "application/json"}
+	for _, body := range []string{`{}`, `{"listener_only":"yes"}`, `{"listener_only":true,"x":1}`} {
+		if code, _ := do(t, s, "POST", url(rev), body, hdr); code != 400 {
+			t.Fatalf("%s: code %d", body, code)
+		}
+	}
+	if code, _ := do(t, s, "POST", fmt.Sprintf("/api/boxes/%d/verification", id), `{"listener_only":true}`, hdr); code != 400 {
+		t.Fatalf("no revision: code %d", code)
+	}
+	if code, _ := do(t, s, "POST", url(rev+7), `{"listener_only":true}`, hdr); code != 409 {
+		t.Fatalf("stale revision: code %d", code)
+	}
+	if got, _ := st.GetBox(ctx, id); got.ListenerOnly {
+		t.Fatal("refused requests must not change it")
+	}
+	if code, out := do(t, s, "POST", url(rev), `{"listener_only":true}`, hdr); code != 200 {
+		t.Fatalf("on: %d %s", code, out)
+	}
+	got, _ := st.GetBox(ctx, id)
+	state, _ := s.m.State(id)
+	if !got.ListenerOnly || !state.Verify.ListenerOnly {
+		t.Fatalf("on: stored %v, state %+v", got.ListenerOnly, state.Verify)
+	}
+	s.monitorOnly = true
+	if code, out := do(t, s, "POST", url(rev), `{"listener_only":false}`, hdr); code != 200 {
+		t.Fatalf("off in monitor-only: %d %s", code, out)
+	}
+	s.monitorOnly = false
+	got, _ = st.GetBox(ctx, id)
+	state, _ = s.m.State(id)
+	if got.ListenerOnly || state.Verify.ListenerOnly {
+		t.Fatalf("off: stored %v, state %+v", got.ListenerOnly, state.Verify)
+	}
+	// An edit moves the box; the page drawn before it cannot opt the new
+	// endpoint in, and neither the record nor the new poller changes.
+	got.Host = "z.example"
+	if err := s.m.UpdateBox(ctx, got, store.Clears{}); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := do(t, s, "POST", url(rev), `{"listener_only":true}`, hdr); code != 409 {
+		t.Fatalf("stale consent after a move: code %d", code)
+	}
+	moved, _ := st.GetBox(ctx, id)
+	state, _ = s.m.State(id)
+	if moved.ListenerOnly || state.Verify.ListenerOnly {
+		t.Fatalf("after a stale enable: stored %v, state %+v", moved.ListenerOnly, state.Verify)
+	}
+	if code, _ := do(t, s, "POST", "/api/boxes/999999/verification?rev=0", `{"listener_only":true}`, hdr); code != 404 {
+		t.Fatalf("missing box: %d", code)
+	}
+}
+
 func TestReadLogValidation(t *testing.T) {
 	s, _ := newTestServer(t)
 	ctx := context.Background()
@@ -1035,7 +1103,57 @@ func TestSettingsDownloadURL(t *testing.T) {
 	}
 }
 
+// A URL stored under an older rule (here a malformed pin) does not make an
+// unrelated save fail, and is kept as it is; changing the URL is checked.
+// A fragment copied from a releases page is accepted (reported after 1.24.0:
+// "https://github.com/userdocs/qbittorrent-nox-static/releases?page=2#release-...").
+func TestSettingsOldDownloadURLDoesNotBlockSaves(t *testing.T) {
+	srv, _ := newTestServer(t)
+	const old = "https://example.com/b#sha256=nothex"
+	st := srv.m.Settings()
+	st.QbtDownloadURL = old
+	srv.m.SetSettings(st)
+	if code, out := do(t, srv, "PUT", "/api/settings", `{"disk_threshold_pct":95}`, nil); code != 200 {
+		t.Fatalf("unrelated save: %d %s", code, out)
+	}
+	if got := srv.m.Settings(); got.DiskThresholdPct != 95 || got.QbtDownloadURL != old {
+		t.Fatalf("after save: %d %q", got.DiskThresholdPct, got.QbtDownloadURL)
+	}
+	if code, _ := do(t, srv, "PUT", "/api/settings", `{"qbt_download_url":"https://example.com/c#sha256=nothex"}`, nil); code != 400 {
+		t.Fatalf("changed to a malformed pin: %d", code)
+	}
+	const page = "https://github.com/userdocs/qbittorrent-nox-static/releases?page=2#release-release-5.1.4_v1.2.20"
+	if code, out := do(t, srv, "PUT", "/api/settings", `{"qbt_download_url":"`+page+`"}`, nil); code != 200 {
+		t.Fatalf("releases-page fragment: %d %s", code, out)
+	}
+}
+
 // The slow-hour threshold defaults to 20 % and is saved within 1..100.
+// The qBittorrent alert waits for 1 (the default) or 2 failed polls; a
+// save that leaves the field out keeps the stored value.
+func TestSettingsQbtAlertPolls(t *testing.T) {
+	srv, _ := newTestServer(t)
+	if got := srv.m.Settings().QbtAlertPolls; got != 1 {
+		t.Fatalf("default %d", got)
+	}
+	for _, c := range []struct {
+		body string
+		code int
+	}{
+		{`{"qbt_alert_polls":0}`, 400},
+		{`{"qbt_alert_polls":3}`, 400},
+		{`{"qbt_alert_polls":2}`, 200},
+		{`{"poll_interval_sec":60}`, 200},
+	} {
+		if code, out := do(t, srv, "PUT", "/api/settings", c.body, nil); code != c.code {
+			t.Errorf("%s: %d %s", c.body, code, out)
+		}
+	}
+	if got := srv.m.Settings().QbtAlertPolls; got != 2 {
+		t.Fatalf("stored %d", got)
+	}
+}
+
 func TestSettingsIOWaitSlowPct(t *testing.T) {
 	srv, _ := newTestServer(t)
 	if got := srv.m.Settings().IOWaitSlowPct; got != 20 {
@@ -1520,4 +1638,36 @@ func TestTransferEstimateNeedsRevisions(t *testing.T) {
 	if code, out := do(t, srv, "POST", p+"?rev=0", `{"path":"dl","bogus":1}`, hdr); code != 400 {
 		t.Errorf("unknown field: %d %s", code, out)
 	}
+}
+
+// The login challenge and the throttle refusal carry the security headers
+// too: they are served before any route runs.
+func TestPreAuthRefusalsCarrySecurityHeaders(t *testing.T) {
+	s, _ := newTestServerWith(t, "admin:secret", "")
+	check := func(name string, rr *httptest.ResponseRecorder, code int) {
+		t.Helper()
+		if rr.Code != code {
+			t.Fatalf("%s: code %d", name, rr.Code)
+		}
+		if rr.Header().Get("Content-Security-Policy") != csp+"; frame-ancestors 'none'" || rr.Header().Get("X-Frame-Options") != "DENY" ||
+			rr.Header().Get("X-Content-Type-Options") != "nosniff" || rr.Header().Get("Referrer-Policy") != "no-referrer" {
+			t.Fatalf("%s: headers %v", name, rr.Header())
+		}
+	}
+	req := httptest.NewRequest("GET", "/api/state", nil)
+	rr := httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+	check("no credential", rr, http.StatusUnauthorized)
+	var last *httptest.ResponseRecorder
+	for range 50 {
+		req = httptest.NewRequest("GET", "/api/state", nil)
+		req.SetBasicAuth("admin", "wrong")
+		last = httptest.NewRecorder()
+		s.ServeHTTP(last, req)
+		if last.Code == http.StatusTooManyRequests {
+			break
+		}
+		check("wrong credential", last, http.StatusUnauthorized)
+	}
+	check("throttled", last, http.StatusTooManyRequests)
 }

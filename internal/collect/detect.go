@@ -141,7 +141,7 @@ func Detect(ctx context.Context, b store.Box) *DetectResult {
 		b.Port = 22
 	}
 	b.HasPassword, b.HasQbtPass = b.Password != "", b.QbtPass != "" // shown by the wizard on every path
-	cctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, sshTimeout())
 	defer cancel()
 	cli, err := sshx.Dial(cctx, sshConfig(&b))
 	if err != nil {
@@ -154,7 +154,7 @@ func Detect(ctx context.Context, b store.Box) *DetectResult {
 	res.Facts.HostKeyFP = sshx.Fingerprint(b.HostKey)
 	add("ok", "ssh auth ok (%s) · host key %s", b.User, res.Facts.HostKeyFP)
 
-	pctx, cancel2 := context.WithTimeout(ctx, probeTimeout)
+	pctx, cancel2 := context.WithTimeout(ctx, sshTimeout())
 	defer cancel2()
 	tag := probe.NewTag()
 	out, stderr, err := cli.RunLimited(pctx, "sh", strings.NewReader(probe.ScriptWithTag(tag)), probeOutputLimit)
@@ -276,7 +276,7 @@ func detectQbt(ctx context.Context, cli *sshx.Client, snap *probe.Snapshot, b *s
 		}
 		qctx, qcancel := context.WithTimeout(ctx, 15*time.Second)
 		hp := fmt.Sprintf("127.0.0.1:%d", port)
-		qc := qbt.NewWithGuard(verifiedDial(cli, hp, port), hp, b.QbtUser, b.QbtPass, g)
+		qc := qbt.NewWithGuard(verifiedDial(cli, hp, port, verifyPolicy{}), hp, b.QbtUser, b.QbtPass, g) // strict: a box's listener-only opt-in is set on its page, after it is added
 		v, err := qc.Version(qctx)
 		qcancel()
 		qc.Close()

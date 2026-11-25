@@ -67,11 +67,13 @@ func main() {
 	auth := flag.String("auth", "", "optional HTTP basic auth as user:password (or set PMSS_AUTH, which -h never prints)")
 	authFile := flag.String("auth-file", os.Getenv("PMSS_AUTH_FILE"), "file holding the HTTP basic auth login as user:password, e.g. a container secret (or set PMSS_AUTH_FILE); one trailing line ending is ignored")
 	basePath := flag.String("base-path", os.Getenv("PMSS_BASE_PATH"), "URL path prefix when a reverse proxy serves the dashboard under a sub-path and forwards it unchanged (e.g. /fleet)")
+	frameAncestors := flag.String("frame-ancestors", os.Getenv("PMSS_FRAME_ANCESTORS"), "origins allowed to embed the dashboard in a frame, comma-separated (e.g. https://homeassistant.local:8123); unset keeps the default refusal")
 	sshKey := flag.String("ssh-key", os.Getenv("PMSS_SSH_KEY"), "private key file tried for every box without a key path of its own, before ~/.ssh/id_* (or set PMSS_SSH_KEY), e.g. a container secret")
 	logLevel := flag.String("log", envOr("PMSS_LOG", "info"), "log level: debug, info, warn, error")
 	secretFile := flag.String("secret-file", os.Getenv("PMSS_SECRET_FILE"), "file holding the secret that encrypts stored credentials (or set PMSS_SECRET to the secret itself, which -h never prints); unset keeps them in plain text")
 	previousSecretFile := flag.String("previous-secret-file", os.Getenv("PMSS_SECRET_PREVIOUS_FILE"), "when changing or removing the secret: file holding the one the credentials are encrypted with now (or set PMSS_SECRET_PREVIOUS); remove it after one successful start")
 	monitorOnly := flag.Bool("monitor-only", os.Getenv("PMSS_MONITOR_ONLY") == "1", "refuse the web UI's actions on the boxes: torrent, client, discovery, container, transfer and password actions answer 403 and their controls are hidden; monitoring runs as usual (or set PMSS_MONITOR_ONLY=1); limits this interface, not the SSH accounts")
+	sshTimeout := flag.String("ssh-timeout", os.Getenv("PMSS_SSH_TIMEOUT"), "how long an SSH connection may take to come up, and how long the detection probe and the poll's probe may run, e.g. 90s or 2m (or set PMSS_SSH_TIMEOUT); raise it for a box too busy to answer within 45s, the default; other SSH steps keep their own deadlines; 24h at most")
 	forgetCreds := flag.Bool("forget-encrypted-credentials", os.Getenv("PMSS_FORGET_ENCRYPTED_CREDENTIALS") == "1", "after losing the secret: remove every stored credential that does not decrypt with the configured one, then start; the edit forms ask for them again")
 	flag.Parse()
 	if !flagGiven("auth") {
@@ -95,6 +97,19 @@ func main() {
 	if authWarn != "" {
 		log.Warn(authWarn)
 	}
+	if *sshTimeout != "" {
+		d, err := time.ParseDuration(*sshTimeout)
+		if err != nil || d <= 0 {
+			fmt.Fprintf(os.Stderr, "-ssh-timeout: %q is not a positive duration (use 90s, 2m, ...)\n", *sshTimeout)
+			os.Exit(2)
+		}
+		if d > collect.MaxSSHTimeout {
+			fmt.Fprintf(os.Stderr, "-ssh-timeout: %q is above the %s maximum\n", *sshTimeout, collect.MaxSSHTimeout)
+			os.Exit(2)
+		}
+		collect.SetSSHTimeout(d)
+		log.Info("ssh timeout", "value", d)
+	}
 	sshx.DefaultKey = *sshKey
 	if w := sshKeyWarning(*sshKey); w != "" {
 		log.Warn(w) // said once at startup; a box that needs the key names it again in its connection error
@@ -107,6 +122,15 @@ func main() {
 			fmt.Fprintln(os.Stderr, "-auth must be user:password, with a non-empty user and password")
 			os.Exit(2)
 		}
+	}
+	var ancestors []string
+	if *frameAncestors != "" {
+		ancestors, err = api.NormalizeFrameAncestors(strings.Split(*frameAncestors, ","))
+		if err != nil {
+			log.Error("invalid -frame-ancestors", "err", err)
+			os.Exit(2)
+		}
+		log.Info("the dashboard may be framed by", "origins", strings.Join(ancestors, " "))
 	}
 	var addrs []string
 	for _, a := range strings.Split(*listen, ",") {
@@ -176,7 +200,7 @@ func main() {
 	if bp != "" {
 		log.Info("serving under base path", "path", bp)
 	}
-	handler := api.New(st, mgr, *auth, bp)
+	handler := api.New(st, mgr, *auth, bp, ancestors)
 	handler.SetLegal(legal.License, legal.ThirdPartyLicenses)
 	handler.SetVersion(version)
 	hosts, wildcard := allowedHostList(addrs, *allowedHosts)

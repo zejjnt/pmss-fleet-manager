@@ -137,6 +137,18 @@ func (s *Snapshot) PortOwner(port int) (ok bool, reason string) {
 	return true, ""
 }
 
+// PortForeign reports whether PortOwner's refusal names another owner: the
+// port is held by another account, by more than one, or by a process whose
+// owner is not visible. Nothing listening, an unreadable table or an
+// unknown own uid are failed or early readings, not evidence of anyone.
+func (s *Snapshot) PortForeign(port int) bool {
+	if !s.ListenersKnown || s.UID <= 0 {
+		return false
+	}
+	uid, found := s.Listeners[port]
+	return found && uid != s.UID
+}
+
 // loopbackReachable reports whether a listener's local address is one that
 // a connection to 127.0.0.1 reaches: either a /proc/net/tcp{,6} address
 // (hex, little-endian words) or the textual form ss prints.
@@ -262,8 +274,9 @@ func PortOwnerNow(out []byte, port int) (ok bool, reason string) {
 }
 
 // EstablishedOwner evaluates EstablishedScript's output for port. known is
-// false only for a box that hides non-listening sockets by policy
-// ("privacy"); the caller then has the pre-connect listener check alone. A
+// false only for a box that denies this account its socket tables by
+// policy ("privacy"); the caller then has the pre-connect listener check
+// alone. A
 // failed inspection, a cut-off output, or an output in which this
 // account's own tunnel connection to the port does not appear refuses. ok
 // requires every tunnel connection of this account whose peer is the
@@ -278,14 +291,84 @@ func PortOwnerNow(out []byte, port int) (ok bool, reason string) {
 // notices the client is gone, and qBittorrent closing its side meanwhile
 // leaves ours in CLOSE-WAIT. It must not refuse every new connection. At
 // least one connection must still pair with an acceptor of ours.
+//
+// An accepting socket the hex table lists as a time-wait record (timer
+// type 3, inode 0) is dead: its process closed it and the kernel only
+// finishes the TCP close, listing it as uid 0 in FIN-WAIT-2 or TIME-WAIT.
+// No file descriptor refers to it and none ever will, so it counts as no
+// acceptor. This is the usual form of the leftover above: qBittorrent
+// closes an idle keep-alive connection, our side waits in CLOSE-WAIT for
+// the box's sshd, and for up to a minute the pair looked like a root-owned
+// acceptor. Both marks are needed: a connection still in the listener's
+// accept queue also has inode 0, but a live timer (Codex on #217), and is
+// not skipped (below). A live socket, root's or another account's,
+// half-closed or not, still refuses.
+//
+// A socket the listener has not handed to accept() yet has no file either:
+// the kernel lists it as uid 0 with inode 0 and a live timer (measured on
+// 6.12, 2026-11-23: "01, uid 0, inode 0, timer 00" until accept(), the
+// listener's uid and an inode after; the kernel of CI's ubuntu-26.04 runner
+// already shows the listener's uid there), and so does an orphan its process
+// closed a moment ago that has not reached time-wait. Neither proves
+// anything about the reader yet, so such an acceptor is not refused or
+// skipped: the verdict is Pending, and the caller reads the table again
+// (verifiedDial) until the socket has an owner or a time-wait record;
+// still pending at the end refuses.
 func EstablishedOwner(out []byte, port int) (ok, known bool, reason string) {
+	v := CheckEstablished(out, port)
+	return v.OK, v.Known, v.Reason
+}
+
+// Established is CheckEstablished's verdict: EstablishedOwner's ok, known
+// and reason, and Pending when the refusal rests only on accepting sockets
+// that have no owner yet (see EstablishedOwner), with Shape the state,
+// inode and timer of one of them (validated, see socketShape).
+type Established struct {
+	OK, Known, Pending bool
+	Reason, Shape      string
+}
+
+// acceptorRow is what EstablishedOwner keeps of one accepting socket.
+type acceptorRow struct {
+	uid    int
+	queued bool   // uid 0, inode 0, a live timer: not accept()ed yet, or an orphan closing
+	shape  string // its state, inode and timer, for the refusal reason
+}
+
+var hexField, decField = regexp.MustCompile(`^[0-9A-Fa-f]{1,2}$`), regexp.MustCompile(`^[0-9]{1,20}$`)
+
+// socketShape renders a socket row's state (and, from the hex tables, its
+// inode and timer type) for a reason; anything not of the kernel's form
+// is shown as "?", so box output never reaches the reason as it is.
+func socketShape(f []string) string {
+	pick := func(i int, re *regexp.Regexp) string {
+		if i < len(f) && re.MatchString(f[i]) {
+			return f[i]
+		}
+		return "?"
+	}
+	if len(f) < 7 {
+		return "state " + pick(3, hexField)
+	}
+	return "state " + pick(3, hexField) + ", inode " + pick(5, decField) + ", timer " + pick(6, hexField)
+}
+
+// CheckEstablished is EstablishedOwner with the Pending case told apart.
+func CheckEstablished(out []byte, port int) Established {
+	ok, known, shape, reason := establishedOwner(out, port)
+	return Established{OK: ok, Known: known, Pending: shape != "", Shape: shape, Reason: reason}
+}
+
+// establishedOwner returns, for a pending verdict, the waiting socket's
+// shape in place of a flag (empty otherwise).
+func establishedOwner(out []byte, port int) (ok, known bool, pending, reason string) {
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	if strings.TrimSpace(lines[len(lines)-1]) != "end" {
-		return false, true, "the box's socket table came back incomplete"
+		return false, true, "", "the box's socket table came back incomplete"
 	}
 	uid, base := -1, 0
-	acceptors := map[string]int{} // our ephemeral port (as printed) -> uid of the accepting socket
-	var clients [][2]string       // our ephemeral port and TCP state, for connections to the loopback port
+	acceptors := map[string]acceptorRow{} // our ephemeral port (as printed) -> the accepting socket
+	var clients [][2]string               // our ephemeral port and TCP state, for connections to the loopback port
 	for _, l := range lines {
 		f := strings.Fields(l)
 		if len(f) == 0 {
@@ -297,20 +380,21 @@ func EstablishedOwner(out []byte, port int) (ok, known bool, reason string) {
 				uid, _ = strconv.Atoi(f[1])
 			}
 		case "privacy":
-			return false, false, "the box hides its non-listening sockets (socket-table privacy)"
+			return false, false, "", "the box does not let this account read its socket tables (socket-table privacy)"
 		case "failed":
-			return false, true, "could not inspect the box's socket table (" + strings.Join(f[1:], " ") + ")"
+			return false, true, "", "could not inspect the box's socket table (" + strings.Join(f[1:], " ") + ")"
 		case "base":
 			if len(f) == 2 && f[1] == "hex" {
 				base = 16
-			} else {
-				base = 10
 			}
 		case "c", "s":
-			if len(f) != 5 || base == 0 {
+			if (len(f) != 5 && (f[0] != "s" || len(f) != 7)) || base == 0 {
 				continue
 			}
-			p, owner, good := listenerPortUID([]string{map[int]string{16: "h", 10: "d"}[base], f[1], f[2]})
+			if len(f) == 7 && f[5] == "0" && f[6] == "03" {
+				continue // a time-wait record: closed by its process, nothing can read it
+			}
+			p, owner, good := listenerPortUID([]string{"h", f[1], f[2]})
 			if !good {
 				continue
 			}
@@ -325,43 +409,160 @@ func EstablishedOwner(out []byte, port int) (ok, known bool, reason string) {
 			if !loopbackReachable(f[4]) {
 				continue // accepted on another address: not reachable by our dial, not ours to judge
 			}
-			if prev, dup := acceptors[f[1]]; dup && prev != owner {
-				acceptors[f[1]] = contestedPort
+			row := acceptorRow{uid: owner, queued: owner == 0 && len(f) == 7 && f[5] == "0", shape: socketShape(f)}
+			if prev, dup := acceptors[f[1]]; dup && prev.uid != owner {
+				acceptors[f[1]] = acceptorRow{uid: contestedPort, shape: "contested"}
 			} else {
-				acceptors[f[1]] = owner
+				acceptors[f[1]] = row
 			}
 		}
 	}
 	if uid < 0 {
-		return false, true, "could not read the account's uid on the box"
+		return false, true, "", "could not read the account's uid on the box"
 	}
 	if len(clients) == 0 {
-		return false, true, fmt.Sprintf("the connection to port %d is not in the box's socket table", port)
+		return false, true, "", fmt.Sprintf("the connection to port %d is not in the box's socket table", port)
 	}
-	paired := 0
+	paired, waiting := 0, ""
 	for _, c := range clients {
-		owner, found := acceptors[c[0]]
+		a, found := acceptors[c[0]]
 		switch {
 		case !found && peerClosed(c[1]):
 			continue // a leftover with no reader on the other side
 		case !found:
-			return false, true, fmt.Sprintf("the socket that accepted the connection to port %d is not visible; refusing to use it", port)
-		case owner != uid:
-			return false, true, fmt.Sprintf("the connection to port %d was accepted by another account (uid %d); refusing to use it", port, owner)
+			return false, true, "", fmt.Sprintf("the socket that accepted the connection to port %d is not visible; refusing to use it", port)
+		case a.uid == uid:
+			paired++
+		case a.queued:
+			waiting = a.shape // judged once it has an owner; any hard refusal below still wins
+		default:
+			return false, true, "", fmt.Sprintf("the connection to port %d was accepted by another account (uid %d, %s); refusing to use it", port, a.uid, a.shape)
 		}
-		paired++
+	}
+	if waiting != "" {
+		return false, true, waiting, fmt.Sprintf("the socket that took the connection to port %d has no owner yet (%s): not accepted by its listener, or closing; refusing to use it", port, waiting)
 	}
 	if paired == 0 {
-		return false, true, fmt.Sprintf("the socket that accepted the connection to port %d is not visible; refusing to use it", port)
+		return false, true, "", fmt.Sprintf("the socket that accepted the connection to port %d is not visible; refusing to use it", port)
 	}
-	return true, true, ""
+	return true, true, "", ""
 }
 
-// peerClosed reports whether a TCP state, as /proc/net/tcp (hex) or ss
-// prints it, means the peer has closed its side: CLOSE-WAIT or LAST-ACK.
+// ScriptUID is the "uid N" line EstablishedScript (and ListenerScript's
+// caller) prints first: this account's uid on the box, or -1.
+func ScriptUID(out []byte) int {
+	for _, line := range strings.Split(string(out), "\n") {
+		if f := strings.Fields(line); len(f) == 2 && f[0] == "uid" {
+			if u, err := strconv.Atoi(f[1]); err == nil && u >= 0 {
+				return u
+			}
+		}
+	}
+	return -1
+}
+
+// ListenStatus is what ListenerIdentity found on a port.
+type ListenStatus int
+
+const (
+	ListenOK          ListenStatus = iota // one listener on 127.0.0.1:port, ours, with a valid cookie
+	ListenNoCookie                        // as ListenOK, but ss printed no cookie (uid still the kernel's)
+	ListenUnavailable                     // ss failed, gave no owner uid, or the rows' source is not shown to be the kernel's diagnostics
+	ListenMalformed                       // incomplete output, a malformed cookie, or a listener shape continuity does not support
+	ListenNone                            // nothing listens there
+	ListenAmbiguous                       // another listener a 127.0.0.1 dial could reach
+	ListenForeign                         // the listener is another account's
+)
+
+// Listener is the listening socket ListenerIdentity found.
+type Listener struct {
+	Status ListenStatus
+	UID    int    // the kernel's owner uid (when Status is ListenOK, ListenNoCookie or ListenForeign)
+	Cookie string // the socket cookie, hex (ListenOK only)
+	Reason string // why, for any other status
+}
+
+// ListenerIdentity reads the rows listenIdentShell printed (from
+// ListenerScript, or EstablishedScript's privacy branch) for port: exactly
+// one listener bound to 127.0.0.1 itself (native IPv4: a v6 wildcard may
+// be v6-only and then lets another account bind 127.0.0.1 beside it, so
+// it proves nothing about an IPv4 connection), owned by uid, with its
+// socket cookie, the kernel's 64-bit socket identity, never reused. Any
+// other row a 127.0.0.1 dial could reach makes it ambiguous; rows for
+// other addresses (127.0.0.2, ::1) do not count. Rows are trusted only
+// when the /proc tables are unreadable to this account (ltab denied) and
+// our row carries the field only ss's inet-diag path prints, so they come
+// from the kernel's socket diagnostics, and only from a complete output.
+func ListenerIdentity(out []byte, port, uid int) Listener {
+	var rows, others [][]string
+	rc, denied, end := -1, false, false
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		switch {
+		case len(f) == 1 && f[0] == "end":
+			end = true
+		case len(f) == 2 && f[0] == "lrc":
+			rc, _ = strconv.Atoi(f[1])
+		case len(f) == 2 && f[0] == "ltab":
+			denied = f[1] == "denied"
+		case len(f) == 6 && f[0] == "l" && f[1] == strconv.Itoa(port):
+			// Only the unscoped address itself is evidence for the
+			// unscoped IPv4 dial; a scoped row (127.0.0.1%lo) is another
+			// listener the dial might reach (fred on #219).
+			base, _, _ := strings.Cut(f[4], "%")
+			switch {
+			case f[4] == "127.0.0.1":
+				rows = append(rows, f)
+			case loopbackReachable(base):
+				others = append(others, f)
+			}
+		}
+	}
+	switch {
+	case !end:
+		return Listener{Status: ListenMalformed, Reason: "the listener read came back incomplete"}
+	case rc != 0:
+		return Listener{Status: ListenUnavailable, Reason: "ss could not list the listening sockets"}
+	case !denied:
+		return Listener{Status: ListenUnavailable, Reason: "the box's socket tables are readable, so ss's listing is not shown to come from the kernel's socket diagnostics"}
+	case len(rows)+len(others) == 0:
+		return Listener{Status: ListenNone, Reason: fmt.Sprintf("nothing is listening on port %d", port)}
+	case len(rows)+len(others) > 1:
+		return Listener{Status: ListenAmbiguous, Reason: fmt.Sprintf("more than one socket listens where a connection to 127.0.0.1:%d could go", port)}
+	}
+	f, native := []string(nil), len(rows) == 1
+	if native {
+		f = rows[0]
+	} else {
+		f = others[0]
+	}
+	if f[2] == "x" {
+		return Listener{Status: ListenUnavailable, Reason: "ss did not report the listener's owner"}
+	}
+	owner, err := strconv.Atoi(f[2])
+	if err != nil || owner < 0 {
+		return Listener{Status: ListenUnavailable, Reason: "ss reported an unreadable owner"}
+	}
+	switch {
+	case owner != uid:
+		return Listener{Status: ListenForeign, UID: owner, Reason: fmt.Sprintf("port %d is held by uid %d, not by this account", port, owner)}
+	case !native:
+		return Listener{Status: ListenMalformed, UID: owner, Reason: fmt.Sprintf("the WebUI on port %d is not bound to 127.0.0.1 itself, which this check needs on a box that hides its socket tables; set qBittorrent's WebUI address to 127.0.0.1", port)}
+	case f[3] == "?":
+		return Listener{Status: ListenMalformed, UID: owner, Reason: "ss printed a malformed socket cookie"}
+	case f[5] != "1":
+		return Listener{Status: ListenUnavailable, UID: owner, Reason: "ss's listing does not show it came from the kernel's socket diagnostics"}
+	case f[3] == "-":
+		return Listener{Status: ListenNoCookie, UID: owner, Reason: "ss did not report the listener's socket cookie"}
+	}
+	return Listener{Status: ListenOK, UID: owner, Cookie: f[3]}
+}
+
+// peerClosed reports whether a TCP state, as /proc/net/tcp prints it,
+// means the peer has closed its side: CLOSE-WAIT or LAST-ACK.
 func peerClosed(state string) bool {
 	switch state {
-	case "08", "09", "CLOSE-WAIT", "LAST-ACK":
+	case "08", "09":
 		return true
 	}
 	return false
@@ -509,6 +710,8 @@ type QuotaInfo struct {
 	FilesSoft int64
 	Source    string // "quota", "file", or "quota+file" (live limits, the fresher ~/.quota's usage)
 	Age       time.Duration
+	BonusPct  float64 // ~/.bonus: the applied Free Bonus Disk percent, 0 when absent
+	BonusGiB  float64 // ~/.bonusQuota: additional disk GiB already in the quota, 0 when absent
 }
 
 // TrafficSeries is one of PMSS's serialized traffic snapshots.
@@ -1283,8 +1486,36 @@ func sameLimit(file, live int64) bool {
 	return d <= live/100
 }
 
+// Caps for the two bonus values. The percentage has no meaning past a
+// doubling several times over, and the GiB value must still convert to int64
+// bytes downstream, so anything larger is a corrupt file, not a bonus.
+const (
+	maxBonusPct = 10000
+	maxBonusGiB = float64(math.MaxInt64 >> 30)
+)
+
+// bonusNumber reads a bonus value. A missing, malformed, non-finite,
+// non-positive or out-of-range file yields false, so the snapshot keeps
+// quota and everything else instead of carrying a number JSON rejects.
+func bonusNumber(raw string, max float64) (float64, bool) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > max {
+		return 0, false
+	}
+	return v, true
+}
+
 func parseQuota(s map[string]string, now time.Time) QuotaInfo {
 	q := QuotaInfo{}
+	// Read before the quota itself: the bonus is its own pair of files and
+	// still means something when quota -v fails. Both readers take a cap:
+	// ParseFloat accepts "inf", and JSON cannot encode it.
+	if v, ok := bonusNumber(s["disk_bonus"], maxBonusPct); ok {
+		q.BonusPct = v
+	}
+	if v, ok := bonusNumber(s["disk_bonus_quota"], maxBonusGiB); ok {
+		q.BonusGiB = v
+	}
 	file, fileOK := parseQuotaLine(s["quota_file"])
 	var age time.Duration
 	ageOK := false

@@ -43,6 +43,8 @@ const S = {
   logOpen: new Set(), // directories whose "older / rotated" group the user expanded on the logs tab
   add: { mode: 'add', step: 1, form: null, errors: {}, detect: null, busy: false, editId: null },
   settingsDraft: null, settingsTouched: {},
+  settingsOpen: false, settingsTab: 'general', lastHash: 'fleet', // the settings dialog, its section, and the page it opened over
+  settingsSaving: false, routed: false, // a save in flight (the dialog is locked until it settles); a page has been routed
   transfers: null, // box-to-box copies from /api/transfers, loaded on a box's transfers tab
   cmp: { days: 7, data: null, busy: false, err: '', sort: { key: 'free', dir: 'desc' } }, // the comparison view
   hist: null, // the history tab's last answer: { box, days, data, busy, err, at }
@@ -50,15 +52,43 @@ const S = {
   xferFocus: null, // a transfer just started: its card is scrolled to and highlighted once
   pw: null, // the open "change password" panel of a box (see blankPw); dropped on leaving the box
   torSort: loadTorSort(), // column sort per torrent table ('qbt', 'rtorrent', 'all'): { key, dir } or null for the default order
-  svcHidden: loadSvcHidden(), // service statuses (lower case) left out of the settings page's Services table
+  svcQ: '', ...loadSvcFilter(), // the Services page's search words (not kept across reloads) and its status and box choices (kept)
+  fleetQ: '', fleetStatus: '', // the overview's search words and chosen status; kept across pages, not across reloads
+  navCollapsed: loadNavCollapsed(), // the left menu folded away; kept across reloads
 };
+// Fold before the first paint: waiting for /api/state would show the empty
+// rail and then collapse it, a visible jump on a slow box or behind a proxy.
+applyNav();
 // The Services table's hidden statuses, kept the way the torrent sort is.
-function loadSvcHidden() { try { const v = JSON.parse(window.localStorage.getItem('pfm.svcHidden') || '[]'); return Array.isArray(v) ? v.filter((k) => typeof k === 'string') : []; } catch { return []; } }
-function saveSvcHidden() { try { window.localStorage.setItem('pfm.svcHidden', JSON.stringify(S.svcHidden)); } catch { /* storage unavailable: this tab only */ } }
+// The Services page's status and box choices, kept in this browser. A
+// status the feed no longer has stays chosen (listed at 0) until changed.
+function loadSvcFilter() {
+  try {
+    const v = JSON.parse(window.localStorage.getItem('pfm.svcFilter') || '{}');
+    return { svcStatus: typeof v.status === 'string' ? v.status : '', svcBox: v.box === 'added' || v.box === 'not-added' ? v.box : '' };
+  } catch { return { svcStatus: '', svcBox: '' }; }
+}
+function saveSvcFilter() { try { window.localStorage.setItem('pfm.svcFilter', JSON.stringify({ status: S.svcStatus, box: S.svcBox })); } catch { /* storage unavailable: this tab only */ } }
 // The torrent tables' sort is a per-browser convenience: kept in
 // localStorage when it is available, per tab otherwise.
 function loadTorSort() { try { const v = JSON.parse(window.localStorage.getItem('pfm.torSort') || '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; } }
 function saveTorSort() { try { window.localStorage.setItem('pfm.torSort', JSON.stringify(S.torSort)); } catch { /* storage unavailable: this tab only */ } }
+// The menu's fold state is a per-browser convenience, kept like the torrent
+// sort. A window with no room for a 220px rail is the reason it exists: the
+// dashboard inside a Home Assistant panel, or a phone.
+function loadNavCollapsed() { try { return window.localStorage.getItem('pfm.navCollapsed') === '1'; } catch { return false; } }
+function saveNavCollapsed() { try { window.localStorage.setItem('pfm.navCollapsed', S.navCollapsed ? '1' : '0'); } catch { /* storage unavailable: this tab only */ } }
+// The class lives on <body> so the folded layout is one rule set in the
+// stylesheet, not an inline width this script has to undo.
+function applyNav() { document.body.classList.toggle('nav-collapsed', !!S.navCollapsed); }
+// The fold hides the button that had focus (the sidebar is display:none), so
+// focus moves to the toggle still shown, and the next Tab enters the menu
+// instead of restarting from the document. A redraw of the sidebar calls this
+// too, to put focus back on the fold button it replaced, and must not scroll
+// the page under the reader. Below 820px the rail sits at the top of the
+// document while Show is fixed, so only the click lets focus scroll it back
+// into view.
+function focusNav(scroll = false) { (S.navCollapsed ? $('#navopen') : $('#side [data-nav="toggle"]'))?.focus({ preventScroll: !scroll }); }
 
 /* ---------- helpers ---------- */
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -135,6 +165,9 @@ function tiersRows(b) {
       ${!io || !cpu ? `<div><span></span><span class="muted">${tiersNote(b, t)}</span></div>` : ''}`;
 }
 const boxById = (id) => S.boxes.find((b) => b.id === id);
+// boxLabelOf labels a box by its full record: the fleet torrents feed
+// carries a slimmer one, without the user and host the label needs.
+const boxLabelOf = (b) => pfmView.boxLabel(boxById(b.id) || b);
 // serviceActive mirrors the server's ServiceActive: Active and Suspended
 // services count towards costs and renewals, every other status is history.
 const serviceActive = (sv) => !!sv && /^(active|suspended)$/i.test(sv.status || '');
@@ -190,16 +223,33 @@ function toast(msg, kind = '') {
   $('#toasts').appendChild(el);
   setTimeout(() => el.remove(), msg.length > 80 ? 9000 : 4500);
 }
-async function api(method, path, body) {
+// api sends one request; timeoutMs (optional) aborts it, throwing a
+// TimeoutError, when no answer has come by then.
+async function api(method, path, body, timeoutMs) {
   const opts = { method, headers: {} };
+  if (timeoutMs) opts.signal = AbortSignal.timeout(timeoutMs);
   if (method !== 'GET') opts.headers['X-PMSS-Request'] = '1'; // the server's CSRF guard: a form cannot send it
   if (body instanceof FormData) opts.body = body; // multipart: the browser sets the boundary
   else if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
   const r = await fetch(path, opts);
-  let data = null;
-  try { data = await r.json(); } catch { /* no body */ }
+  const data = await readJSON(r, opts.signal);
   if (!r.ok) throw Object.assign(new Error((data?.error ? data.error + (data.output ? ' — ' + data.output.split('\n').slice(-2).join(' · ') : '') : null) || `${r.status} ${r.statusText}`), { status: r.status });
   return data;
+}
+
+// readJSON reads a response's JSON body, null for none or not JSON. With a
+// signal, the read is bound by it too: a body that stalls after the
+// headers rejects with the signal's reason (a TimeoutError) instead of
+// reading as an empty answer (fred on #232).
+function readJSON(r, signal) {
+  const body = r.json().catch(() => null);
+  if (!signal) return body;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason || Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    if (signal.aborted) { abort(); return; }
+    signal.addEventListener('abort', abort, { once: true });
+    body.then(resolve).finally(() => signal.removeEventListener('abort', abort));
+  });
 }
 
 /* ---------- routing ---------- */
@@ -207,7 +257,20 @@ function route() {
   const h = location.hash.replace(/^#\/?/, '');
   const parts = h.split('/').filter(Boolean);
   const view = parts[0] || 'fleet';
-  S.view = ['fleet', 'torrents', 'compare', 'box', 'add', 'alerts', 'settings', 'edit'].includes(view) ? view : 'fleet';
+  // #/settings opens the dialog over the page it was opened from (or the
+  // fleet, on a fresh load) and leaves that page's address in the bar.
+  // A page already on show is left exactly as it is (an edit form keeps its
+  // draft, a box keeps its tab): only a fresh load routes the page under it
+  // (fred on #232).
+  if (view === 'settings') {
+    history.replaceState(null, '', `#/${S.lastHash}`);
+    openSettings(parts[1]);
+    if (!S.routed) route();
+    return;
+  }
+  S.routed = true;
+  S.lastHash = h || 'fleet';
+  S.view = ['fleet', 'torrents', 'compare', 'box', 'add', 'alerts', 'services', 'edit'].includes(view) ? view : 'fleet';
   if (S.view === 'compare') void loadCompare();
   if (S.view === 'box') {
     S.selId = Number(parts[1]) || null;
@@ -225,7 +288,7 @@ function route() {
   }
   if (S.view === 'alerts') void loadAlerts();
   if (S.view === 'torrents') void loadTorrents();
-  if (S.view === 'settings') { S.settingsDraft = settingsDraftOf(S.settings); S.settingsTouched = {}; void loadServices(); void loadPMDB(); void loadPlans(); }
+  if (S.view === 'services') void loadServices();
   S.filter = '';
   S.torAdd = null;
   S.logView = null;
@@ -260,7 +323,7 @@ async function loadState() {
     S.totals = d.totals || {};
     if (r.kept) recomputeTotals(); // the list is newer than the snapshot's totals
     S.settings = d.settings || {};
-    applyTheme(S.view === 'settings' && S.settingsDraft && S.settingsTouched.theme ? S.settingsDraft.theme : S.settings.theme); // keep an unsaved preview
+    applyTheme(S.settingsOpen && S.settingsDraft && S.settingsTouched.theme ? S.settingsDraft.theme : S.settings.theme); // keep an unsaved preview
     if (!S.fleetViewTouched) S.fleetView = S.settings.fleet_view || 'cards';
     S.baseline = true; // a full snapshot has landed at least once
     return true;
@@ -349,7 +412,7 @@ async function loadPMDB() {
   try { next = await api('GET', BASE + '/api/pmdb'); } catch (e) { next = { enabled: false, hosts: [], error: e.message }; }
   if (seq !== pmdbSeq) return;
   S.pmdb = next;
-  if (S.view === 'settings') render();
+  if (S.settingsOpen) renderSettings();
 }
 async function loadPlans() {
   const seq = ++plansSeq;
@@ -357,15 +420,16 @@ async function loadPlans() {
   try { next = await api('GET', BASE + '/api/plans'); } catch (e) { next = { configured: false, plans: [], error: e.message }; }
   if (seq !== plansSeq) return;
   S.plans = next;
-  if (S.view === 'settings') render();
+  if (S.settingsOpen) renderSettings();
 }
 async function loadServices() {
   const seq = ++servicesSeq;
   let next;
-  try { next = await api('GET', BASE + '/api/services'); } catch (e) { next = { configured: false, services: [], error: e.message }; }
+  // failed: the request itself failed, which says nothing about the key.
+  try { next = await api('GET', BASE + '/api/services'); } catch (e) { next = { configured: false, failed: true, services: [], error: e.message }; }
   if (seq !== servicesSeq) return; // a newer load or a sync result landed meanwhile
   S.services = next;
-  if (S.view === 'settings') render();
+  if (S.view === 'services') render();
 }
 async function loadAlerts() {
   const seq = ++alertsSeq;
@@ -453,18 +517,19 @@ function connectEvents() {
         if (S.view === 'compare') void loadCompare();
         if (S.view === 'box' && S.tab === 'history' && S.selId) void loadHistory(S.selId);
       }
-      if (S.view !== 'settings') { render(); return; }
+      if (!S.settingsOpen) { render(); return; }
       for (const k of Object.keys(S.settings)) if (!S.settingsTouched[k] && !SECRET_SETTINGS.has(k)) S.settingsDraft[k] = S.settings[k];
       applyTheme(S.settingsDraft.theme);
       void loadPMDB(); // the other tab may have switched the catalogue off or changed the identifier: the panel follows
       render();
+      renderSettings();
     });
   });
   es.addEventListener('services', async (ev) => {
     const e = JSON.parse(ev.data);
     pfmRevisions.acceptAlerts(S, e.alerts_unacked, e.alerts_rev || 0);
     await loadState();
-    if (S.view === 'settings') void loadServices();
+    if (S.view === 'services') void loadServices();
     else if (S.view === 'box' && S.selId) void loadDetail(S.selId);
     else render();
   });
@@ -472,14 +537,14 @@ function connectEvents() {
     const e = JSON.parse(ev.data);
     pfmRevisions.acceptAlerts(S, e.alerts_unacked, e.alerts_rev || 0);
     await loadState(); // every box's tiers were re-resolved
-    if (S.view === 'settings') void loadPlans();
+    if (S.settingsOpen) void loadPlans();
     else if (S.view === 'box' && S.selId) void loadDetail(S.selId);
     else render();
   });
   es.addEventListener('pmdb', (ev) => {
     const e = JSON.parse(ev.data);
     pfmRevisions.acceptAlerts(S, e.alerts_unacked, e.alerts_rev || 0);
-    if (S.view === 'settings') void loadPMDB();
+    if (S.settingsOpen) void loadPMDB();
   });
   es.addEventListener('transfers', () => {
     if (S.view === 'box' && S.tab === 'transfers') void loadTransfers();
@@ -514,19 +579,26 @@ function recomputeTotals() {
 }
 
 /* ---------- rendering ---------- */
-function render() { renderSide(); renderMain(); }
+// While an input method is composing text in a search box, replacing #main
+// would destroy the composition (a refocused copy cannot resume it): the
+// main render waits for compositionend, which renders with the committed text.
+let composing = false;
+function render() { renderSide(); if (!composing) renderMain(); }
 
 function renderSide() {
   const t = S.totals || {};
   const navActive = (v) => (S.view === v || (v === 'fleet' && (S.view === 'box' || S.view === 'edit'))) ? 'active' : '';
-  $('#side').innerHTML = `
-    <div class="brand"><div class="led"></div><div class="name">FLEET<span>.ctl</span></div></div>
+  const side = $('#side');
+  const navFocused = side.contains(document.activeElement) && document.activeElement.dataset.nav === 'toggle'; // found again below
+  side.innerHTML = `
+    <div class="brand"><div class="led"></div><div class="name">FLEET<span>.ctl</span></div>
+      <button class="nav-toggle ghost" data-nav="toggle" title="hide the menu" aria-label="hide the menu">«</button></div>
     <button class="nav ${navActive('fleet')}" data-go="/fleet"><span>fleet</span></button>
     <button class="nav ${navActive('torrents')}" data-go="/torrents"><span>torrents</span></button>
     <button class="nav ${navActive('compare')}" data-go="/compare"><span>compare</span></button>
     <button class="nav ${navActive('add')}" data-go="/add"><span>add box</span></button>
     <button class="nav ${navActive('alerts')}" data-go="/alerts"><span>alerts</span>${S.unacked ? `<span class="badge">${S.unacked}</span>` : ''}</button>
-    <button class="nav ${navActive('settings')}" data-go="/settings"><span>settings</span></button>
+    ${S.settings?.has_pm_api_key || S.view === 'services' ? `<button class="nav ${navActive('services')}" data-go="/services"><span>services</span></button>` : ''}
     <div class="spacer"></div>
     <div class="side-stats">
       <div><span>boxes</span><b>${t.count || 0}</b></div>
@@ -535,7 +607,65 @@ function renderSide() {
       <div><span>last poll</span><b>${fmtAgo(t.last_poll)}</b></div>
       <div class="conn ${S.live ? 'live' : ''}"><span class="dot"></span>${S.live ? 'live updates' : 'reconnecting…'}</div>
       ${S.monitorOnly ? '<div class="muted" title="started with -monitor-only: torrent, client, discovery, container, transfer and password actions are refused; monitoring runs as usual">monitor-only</div>' : ''}
-    </div>`;
+    </div>
+    <button class="nav side-settings ${S.settingsOpen ? 'active' : ''}" data-act="settings:open" aria-haspopup="dialog"><span>settings</span></button>`;
+  if (navFocused) focusNav();
+}
+
+/* ---------- settings dialog ---------- */
+// openSettings shows the dialog over the current page, with a fresh draft of
+// the saved settings (or keeps the open one, switching to tab if given).
+function openSettings(tab) {
+  if (tab && SETTINGS_TABS.some(([k]) => k === tab)) S.settingsTab = tab;
+  if (!S.settingsOpen) {
+    S.settingsOpen = true;
+    S.settingsDraft = settingsDraftOf(S.settings); S.settingsTouched = {};
+    void loadPMDB(); void loadPlans();
+  }
+  renderSettings();
+  renderSide();
+  $('.dlg-tabs .on')?.focus();
+}
+// closeSettings drops the draft (asking first when something was changed)
+// and puts the saved theme back if a preview was showing.
+function closeSettings() {
+  if (!S.settingsOpen || S.settingsSaving) return; // a save in flight settles first
+  if (settingsDirty() && !confirm('Discard the settings you changed?')) return;
+  S.settingsOpen = false; S.settingsDraft = null; S.settingsTouched = {};
+  applyTheme(S.settings.theme);
+  renderSettings();
+  render();
+  // The settings button sits in the rail, which is hidden when folded: focus
+  // would land on <body>, so hand it to the toggle still shown instead.
+  if (S.navCollapsed) focusNav(); else $('[data-act="settings:open"]')?.focus();
+}
+// renderSettings draws the dialog in its own layer, outside #main, so the
+// pages' live re-renders never touch it; a field with the caret keeps it.
+function renderSettings() {
+  const d = $('#dlg');
+  if (!d) return;
+  document.body.classList.toggle('dlg-open', S.settingsOpen);
+  if (!S.settingsOpen) { d.innerHTML = ''; return; }
+  // The control with focus is found again after the redraw by what it is:
+  // a field by its setting, a tab by its section, a choice by its value,
+  // a button by its action (a late plan or pmdb answer redraws the dialog).
+  const ae = document.activeElement;
+  const inDlg = ae && d.contains(ae);
+  const q = (v) => String(v).replace(/["\\]/g, '\\$&'); // our own identifiers; quoted for the attribute selector
+  let key = '';
+  if (inDlg && ae.dataset.s) key = `[data-s="${q(ae.dataset.s)}"]`;
+  else if (inDlg && ae.dataset.stab) key = `[data-stab="${q(ae.dataset.stab)}"]`;
+  else if (inDlg && ae.dataset.sSeg) key = `[data-s-seg="${q(ae.dataset.sSeg)}"][data-v="${q(ae.dataset.v)}"]`;
+  else if (inDlg && ae.dataset.act) key = `[data-act="${q(ae.dataset.act)}"]`;
+  const sel = key && ae.dataset.s && ae.type !== 'checkbox' && typeof ae.selectionStart === 'number' ? [ae.selectionStart, ae.selectionEnd] : null;
+  const pane0 = d.querySelector('.dlg-pane');
+  const scroll = pane0 && pane0.dataset.pane === S.settingsTab ? pane0.scrollTop : 0; // a new section starts at its top
+  d.innerHTML = viewSettings();
+  if (S.settingsSaving) d.querySelector('.dlg-pane fieldset')?.setAttribute('disabled', '');
+  const pane = d.querySelector('.dlg-pane');
+  if (pane) pane.scrollTop = scroll;
+  const el = key ? d.querySelector(key) : null;
+  if (el) { el.focus({ preventScroll: true }); if (sel) el.setSelectionRange(sel[0], sel[1]); }
 }
 
 function renderMain() {
@@ -549,17 +679,33 @@ function renderMain() {
   const ae = document.activeElement;
   const pwKey = ae && m.contains(ae) && ae.dataset.pw && ae.type !== 'checkbox' ? ae.dataset.pw : '';
   const pwSel = pwKey ? [ae.selectionStart, ae.selectionEnd] : null;
+  // Likewise a search box (the overview's, or a filter) that has the caret,
+  // and an overview status chip, found again by its status.
+  const inMain = ae && m.contains(ae);
+  const flKey = inMain ? ('fleetq' in ae.dataset ? '[data-fleetq]' : 'svcq' in ae.dataset ? '[data-svcq]' : 'filter' in ae.dataset ? '[data-filter]' : '') : '';
+  const flSel = flKey ? [ae.selectionStart, ae.selectionEnd] : null;
+  const chipKey = inMain && ae.dataset.act === 'fleet:status' ? ae.dataset.status : null;
+  const svcfKey = inMain && ae.dataset.svcf ? ae.dataset.svcf : '';
   switch (S.view) {
     case 'box': m.innerHTML = viewBox(); break;
     case 'torrents': m.innerHTML = viewTorrents(); break;
     case 'compare': m.innerHTML = viewCompare(); break;
     case 'add': case 'edit': m.innerHTML = viewAdd(); break;
     case 'alerts': m.innerHTML = viewAlerts(); break;
-    case 'settings': m.innerHTML = viewSettings(); break;
+    case 'services': m.innerHTML = viewServices(); break;
     default: m.innerHTML = viewFleet();
   }
   const pwEl = pwKey ? m.querySelector(`[data-pw="${pwKey}"]`) : null;
-  if (pwEl) { pwEl.focus(); pwEl.setSelectionRange(pwSel[0], pwSel[1]); }
+  // preventScroll: focus() would scroll the field into view, pulling a
+  // reader who scrolled down the page back up on every poll.
+  if (pwEl) { pwEl.focus({ preventScroll: true }); pwEl.setSelectionRange(pwSel[0], pwSel[1]); }
+  const flEl = flKey ? m.querySelector(flKey) : null;
+  if (flEl) { flEl.focus({ preventScroll: true }); flEl.setSelectionRange(flSel[0], flSel[1]); }
+  if (chipKey !== null) {
+    const chip = [...m.querySelectorAll('[data-act="fleet:status"]')].find((el) => el.dataset.status === chipKey) || m.querySelector('[data-fleetq]');
+    if (chip) chip.focus({ preventScroll: true });
+  }
+  if (svcfKey) m.querySelector(`[data-svcf="${svcfKey}"]`)?.focus({ preventScroll: true });
   const ll = $('.loglist');
   if (ll && listTop !== null) ll.scrollTop = listTop;
   const lv = $('#logview');
@@ -592,9 +738,11 @@ function renderMain() {
 function viewFleet() {
   const t = S.totals || {};
   const renew = t.next_renewal ? `${esc(t.next_renewal.slice(5))} <small>· ${daysUntil(t.next_renewal) < 0 ? 'overdue' : daysUntil(t.next_renewal) + 'd'}</small>` : '—';
+  const F = pfmView.fleetFilter(S.boxes, S.fleetQ, S.fleetStatus, boxSearchText);
   const body = S.boxes.length === 0
     ? `<div class="empty">no boxes yet — <a href="#/add">add your first box</a></div>`
-    : (S.fleetView === 'table' ? fleetTable() : fleetCards());
+    : `${fleetFilterBar(F)}${!F.shown.length ? `<div class="empty">no box matches — <button class="link" data-act="fleet:clear">clear the filter</button></div>`
+      : S.fleetView === 'table' ? fleetTable(F.shown) : fleetCards(F.shown)}`;
   return `
     <div class="head">
       <div><div class="eyebrow">PMSS</div><h1>Fleet overview</h1></div>
@@ -618,6 +766,25 @@ function viewFleet() {
       ${t.currency ? `<div><div class="tile-label">monthly cost</div><div class="tile-value">${fmtMoney(t.monthly_cost, t.currency)}${t.monthly_cost_fleet > t.monthly_cost + 0.005 ? ` <small title="including services not added as boxes">/ ${fmtMoney(t.monthly_cost_fleet, t.currency)} total</small>` : ''}</div></div>` : ''}
     </div>
     ${body}`;
+}
+// boxSearchText: what the overview's search looks in: the name, the host
+// as shown (its hostname, else the address it was added with), type, plan,
+// host CPU model and status. All of it is on the card; the table row has no
+// plan column and shows the status as its light.
+function boxSearchText(b) {
+  return [b.name, b.hostname || b.host, b.type, planOf(b), b.host_sys?.cpu_short, statusLabel(b.status)];
+}
+// fleetFilterBar: the search box and the status choice above the boxes,
+// with how many are shown while either narrows them. The tiles above stay
+// fleet-wide.
+function fleetFilterBar(F) {
+  const chips = F.statuses.length > 1 || S.fleetStatus
+    ? `<div class="seg" role="group" aria-label="status shown">${F.statuses.map((c) => `<button class="${c.on ? 'on' : ''}" aria-pressed="${c.on}" data-act="fleet:status" data-status="${esc(c.key)}" title="${c.on ? 'click to show every status' : 'show only these'}">${esc(statusLabel(c.key))} ${c.count}</button>`).join('')}</div>` : '';
+  return `<div class="fleet-filter">
+      <input class="filter" type="search" placeholder="search name, host, type, plan, cpu…" aria-label="search boxes" data-fleetq value="${esc(S.fleetQ)}">
+      ${chips}
+      ${F.filtered ? `<span class="muted">showing ${F.shown.length} of ${S.boxes.length} boxes · <button class="link" data-act="fleet:clear">clear</button></span>` : ''}
+    </div>`;
 }
 const CARD_SIZES = [[280, 'S'], [340, 'M'], [420, 'L'], [520, 'XL']];
 // slowPct: the hourly iowait mean above which an hour counts as slow.
@@ -659,16 +826,17 @@ function iowaitTitle(b) {
   const avg = (v, n) => (n ? fmtPct(v) : 'no polls yet');
   return `host iowait: now ${h.cpu_ok ? fmtPct(h.cpu_iowait_pct) : 'unknown'} · 15 min ${avg(w.avg15, w.n15)} · 30 min ${avg(w.avg30, w.n30)} · 1 h ${avg(w.avg60, w.n60)} (means over this dashboard's polls, ${w.n15 || 0} / ${w.n30 || 0} / ${w.n60 || 0} of them; the windows restart with the dashboard)`;
 }
-function fleetCards() {
+function fleetCards(boxes) {
   const dt = S.settings.disk_threshold_pct || 90, tt = S.settings.traffic_threshold_pct || 90;
-  return `<div class="cards" style="--card-min:${cardMin()}px">${S.boxes.map((b) => {
+  return `<div class="cards" style="--card-min:${cardMin()}px">${boxes.map((b) => {
     const tl = b.traffic.limit_bytes > 0;
     return `
     <div class="card click" data-go="/box/${b.id}">
       <div class="card-head">
         <div class="card-title"><span class="led ${b.status}" title="${esc(statusLabel(b.status))}${b.status_reason ? ' — ' + esc(b.status_reason) : ''}"></span><span class="n">${esc(b.name)}</span>${iowaitCell(b)}</div>
         <div class="sub">${esc(b.hostname || b.host)}${b.status_reason ? ` · <span class="${b.status === 'offline' ? 'bad' : 'warn'}">${esc(b.status_reason)}</span>` : ''}${(() => { const n = retryNote(b); return n ? ` · <span class="muted">${esc(n)}</span>` : ''; })()}</div>
-        <div class="tags"><span class="tag">${esc(b.type)}</span>${planOf(b) ? `<span class="tag" title="plan">${esc(planOf(b))}</span>` : ''}${tiersTag(b)}${b.host_sys.cpu_short ? `<span class="tag" title="${esc(b.host_sys.cpu_model)}">${esc(b.host_sys.cpu_short)}${b.host_sys.hw_encode === 'QSV' || b.host_sys.hw_encode === 'VAAPI' || b.host_sys.hw_encode === 'NVENC' ? ' · ' + esc(b.host_sys.hw_encode) : ''}</span>` : ''}${b.qbt.enabled && b.qbt.version ? `<span class="tag" title="qBittorrent${b.qbt.update_available ? ', update available' : ''}">qbt ${esc(b.qbt.version)}${b.qbt.update_available ? ' ↑' : ''}</span>` : ''}${b.rtorrent?.enabled && b.rtorrent.version ? `<span class="tag" title="rTorrent">rt ${esc(b.rtorrent.version)}</span>` : ''}${discoveryTag(b.qbt)}</div>
+        ${(() => { const l = verifyLinks(b, true); return l.blocked ? `<div class="sub">${l.blocked}</div>` : ''; })()}
+        <div class="tags"><span class="tag">${esc(b.type)}</span>${verifyLinks(b, true).tag}${planOf(b) ? `<span class="tag" title="plan">${esc(planOf(b))}</span>` : ''}${tiersTag(b)}${b.host_sys.cpu_short ? `<span class="tag" title="${esc(b.host_sys.cpu_model)}">${esc(b.host_sys.cpu_short)}${b.host_sys.hw_encode === 'QSV' || b.host_sys.hw_encode === 'VAAPI' || b.host_sys.hw_encode === 'NVENC' ? ' · ' + esc(b.host_sys.hw_encode) : ''}</span>` : ''}${b.qbt.enabled && b.qbt.version ? `<span class="tag" title="qBittorrent${b.qbt.update_available ? ', update available' : ''}">qbt ${esc(b.qbt.version)}${b.qbt.update_available ? ' ↑' : ''}</span>` : ''}${b.rtorrent?.enabled && b.rtorrent.version ? `<span class="tag" title="rTorrent">rt ${esc(b.rtorrent.version)}</span>` : ''}${discoveryTag(b.qbt)}</div>
       </div>
       <div style="display:grid;gap:8px">
         <div><div class="kv"><span>disk</span><b>${b.disk.ok || b.disk.quota_bytes ? `${fmtBytes(b.disk.used_bytes, 1)} / ${fmtBytes(b.disk.quota_bytes, 1)}` : 'n/a'}</b></div>
@@ -684,13 +852,13 @@ function fleetCards() {
     </div>`;
   }).join('')}</div>`;
 }
-function fleetTable() {
+function fleetTable(boxes) {
   const dt = S.settings.disk_threshold_pct || 90, tt = S.settings.traffic_threshold_pct || 90;
   return `<div class="table fleet-table">
     <div class="trow head"><span>box</span><span>type</span><span>host cpu</span><span>disk</span><span>upload 30d</span><span>up / down</span><span>torrents</span><span>cpu/ram</span><span title="host iowait: now · 15 min · 30 min · 1 h">iowait</span><span>host up</span></div>
-    ${S.boxes.map((b) => `
+    ${boxes.map((b) => `
     <div class="trow click" data-go="/box/${b.id}">
-      <div style="display:flex;align-items:center;gap:8px;min-width:0"><span class="led ${b.status}"></span><div class="ellip"><div class="ellip" style="font-weight:600">${esc(b.name)}</div><div class="sub">${esc(b.hostname || b.host)}</div></div></div>
+      <div style="display:flex;align-items:center;gap:8px;min-width:0"><span class="led ${b.status}"></span><div class="ellip"><div class="ellip" style="font-weight:600">${esc(b.name)}</div><div class="sub">${(() => { const l = verifyLinks(b, false); return l.blocked || l.tag || esc(b.hostname || b.host); })()}</div></div></div>
       <span class="muted">${esc(b.type)}</span>
       <span class="ellip" title="${esc(b.host_sys.cpu_model || '')}">${esc(b.host_sys.cpu_short || '—')}${b.host_sys.hw_encode ? ` <span class="${b.host_sys.gpu_access ? 'ok' : 'warn'}" style="font-size:10px">${esc(b.host_sys.hw_encode)}</span>` : ''}</span>
       <div><div style="font-size:11px">${b.disk.quota_bytes ? `${fmtBytes(b.disk.used_bytes, 1)} / ${fmtBytes(b.disk.quota_bytes, 1)}` : 'n/a'}</div><div class="meter" style="margin-top:4px;height:3px"><i class="${levelClass(b.disk.pct, dt)}" style="width:${Math.min(100, b.disk.pct)}%"></i></div></div>
@@ -717,6 +885,9 @@ function viewBox() {
   if (pfmView.torrentsTab(b)) tabs.push(['torrents', 'torrents']); // the stopped-on-purpose note and a removal notice live there too
   if (b.docker.enabled || b.docker.socket_up) tabs.push(['containers', 'containers']);
   tabs.push(['history', 'history'], ['services', 'services'], ['logs', 'logs'], ['storage', 'storage'], ['transfers', 'transfers'], ['host', 'host']);
+  // Shown when it has something to say, and whenever it is asked for (the
+  // card's link, a reload of that URL), so the link always lands here.
+  if (pfmView.verifyView(b.verify).page || S.tab === 'verification') tabs.push(['verification', 'verification']);
   if (!tabs.some(([k]) => k === S.tab)) S.tab = 'overview';
   const renewDays = daysUntil(renewalOf(b));
   let body = '';
@@ -730,6 +901,7 @@ function viewBox() {
     case 'storage': body = tabStorage(b); break;
     case 'transfers': body = tabTransfers(b); break;
     case 'host': body = tabHost(b); break;
+    case 'verification': body = tabVerification(b); break;
     default: body = tabOverview(b, renewDays);
   }
   return `
@@ -745,13 +917,13 @@ function boxPowerBtn(b, q) {
   if (S.monitorOnly) return '';
   const again = q.pmss_managed ? 'then Pulsed Media\'s watchdog starts it again' : 'then started again with the box\'s start command (default: ~/bin/qbt-start when present)';
   return q.enabled ? (q.process_up
-    ? `<button ${boxRef(b)} data-act="qbt:restart" data-confirm="Restart qbittorrent-nox on ${esc(b.name)}? It is asked to exit cleanly, ${again}">${q.restart_needed ? '<span class="warn">restart client</span>' : 'restart client'}</button><button ${boxRef(b)} data-act="qbt:stop" data-confirm="Stop qbittorrent-nox on ${esc(b.name)}? Torrents stop seeding until it is started again (the cron helper restarts it within 5 min if installed).">stop client</button>`
+    ? `<button ${boxRef(b)} data-act="qbt:restart" data-confirm="Restart qbittorrent-nox on ${esc(boxLabelOf(b))}? It is asked to exit cleanly, ${again}">${q.restart_needed ? '<span class="warn">restart client</span>' : 'restart client'}</button><button ${boxRef(b)} data-act="qbt:stop" data-confirm="Stop qbittorrent-nox on ${esc(boxLabelOf(b))}? Torrents stop seeding until it is started again (the cron helper restarts it within 5 min if installed).">stop client</button>`
     : q.pmss_managed ? '' : `<button ${boxRef(b)} data-act="qbt:start">start client</button>`) : '';
 }
 function boxInstallBtn(b, q) {
   if (q.pmss_managed || S.monitorOnly) return '';
   return (q.enabled || q.installed || b.type === 'seedbox')
-    ? `<button ${boxRef(b)} data-act="qbt:install" data-confirm="${q.installed ? 'Download the latest qbittorrent-nox build and replace ~/bin/qbittorrent-nox on ' + esc(b.name) + '? The running instance keeps the old version until restarted.' : 'Download qbittorrent-nox to ~/bin on ' + esc(b.name) + '?'}">${q.installed ? (q.update_available ? `<span class="warn">update client → ${esc(q.latest_version)}</span>` : 'update client') : 'install client'}</button>` : '';
+    ? `<button ${boxRef(b)} data-act="qbt:install" data-confirm="${q.installed ? 'Download the latest qbittorrent-nox build and replace ~/bin/qbittorrent-nox on ' + esc(boxLabelOf(b)) + '? The running instance keeps the old version until restarted.' : 'Download qbittorrent-nox to ~/bin on ' + esc(boxLabelOf(b)) + '?'}">${q.installed ? (q.update_available ? `<span class="warn">update client → ${esc(q.latest_version)}</span>` : 'update client') : 'install client'}</button>` : '';
 }
 function boxActions(b) {
   return `<div class="actions">
@@ -760,7 +932,7 @@ function boxActions(b) {
         ${boxPowerBtn(b, b.qbt)}
         ${S.monitorOnly || b.status === 'disabled' ? '' : '<button data-act="pw:open" title="set a new password for this account on the box: Linux login, web panel and qBittorrent WebUI">password</button>'}
         <button data-go="/edit/${b.id}">edit</button>
-        <button class="danger" data-act="remove" data-confirm="Remove ${esc(b.name)} from the fleet? Its alerts are deleted. Nothing on the box is touched.">remove</button>
+        <button class="danger" data-act="remove" data-confirm="Remove ${esc(boxLabelOf(b))} from the fleet? Its alerts are deleted. Nothing on the box is touched.">remove</button>
       </div>`;
 }
 // The password panel's state: the two typed passwords, the places ticked,
@@ -774,7 +946,7 @@ function passwordPanel(b) {
   const tick = (k, text) => `<label class="check" style="align-items:flex-start"><input type="checkbox" data-pw="t_${k}" ${d.t[k] ? 'checked' : ''} ${off}><span>${text}</span></label>`;
   const again = b.qbt?.pmss_managed ? 'Pulsed Media\'s watchdog starts it again' : 'started again with the box\'s start command';
   const curHint = d.saved === null ? '' : d.saved ? '(blank uses the saved SSH password)' : '(the one Pulsed Media\'s panel shows, unless you changed it)';
-  return `<div class="panel" style="margin-bottom:20px"><div class="tile-label">change the password of ${esc(b.user)} on ${esc(b.name)}</div>
+  return `<div class="panel" style="margin-bottom:20px"><div class="tile-label">change the password on ${esc(boxLabelOf(b))}</div>
     <div class="muted" style="margin:6px 0 12px">Sets a new password in the places Pulsed Media's setup put the first one. Their client panel is not told: it keeps showing the old password, and a password reset from their side replaces this one again. Save the new password in your password manager first; the dashboard keeps it only where it logs in with it itself.</div>
     <div class="f2">
       <label class="f">current password <span class="hint">${curHint}</span><input data-pw="cur" type="${type}" value="${esc(d.cur)}" autocomplete="off" spellcheck="false" ${d.t.account ? off : 'disabled'}></label>
@@ -830,7 +1002,7 @@ function ovDiskPanel(b, dt) {
   return `<div class="panel"><div class="tile-label">disk</div>
       <div class="tile-value">${fmtBytes(b.disk.used_bytes, 2)} <small>/ ${b.disk.quota_bytes ? fmtBytes(b.disk.quota_bytes, 1) : 'n/a'}</small></div>
       <div class="meter thick"><i class="${levelClass(b.disk.pct, dt)}" style="width:${Math.min(100, b.disk.pct)}%"></i></div>
-      <div class="note">${b.disk.quota_bytes ? `${fmtPct(b.disk.pct)} used · ${fmtBytes(Math.max(0, b.disk.quota_bytes - b.disk.used_bytes), 1)} free` : 'quota unknown'}${b.disk.source === 'file' ? ` · snapshot ${fmtDur(b.disk.age_sec)} old` : ''}</div></div>`;
+      <div class="note">${b.disk.quota_bytes ? `${fmtPct(b.disk.pct)} used · ${fmtBytes(Math.max(0, b.disk.quota_bytes - b.disk.used_bytes), 1)} free` : 'quota unknown'}${b.disk.bonus_pct ? ` · +${b.disk.bonus_pct}% bonus` : ''}${b.disk.bonus_bytes ? ` · ${fmtBytes(b.disk.bonus_bytes, 1)} additional disk (in quota)` : ''}${b.disk.source === 'file' ? ` · snapshot ${fmtDur(b.disk.age_sec)} old` : ''}</div></div>`;
 }
 function ovUploadPanel(b, tt) {
   const tr = b.traffic;
@@ -894,7 +1066,7 @@ function ovBinaryRow(q) {
 function ovAutostartRow(b, q) {
   if (q.pmss_managed) return `<div><span>autostart</span><span class="muted">Pulsed Media watchdog</span></div>`;
   const stale = q.start_helper_stale ? ' <span class="warn" title="~/bin/qbt-start checks for a running client with $USER, which is empty under cron, so every cron run starts another copy. Reapply rewrites the helper (the old one is saved to ~/.config/pmss-fleet-manager/qbt-start.bak).">helper needs a rewrite</span>' : '';
-  return `<div><span>autostart</span><span>${q.start_helper && q.cron_installed ? 'qbt-start + cron' : q.start_helper ? 'qbt-start present, <span class="warn">no cron</span>' : '<span class="warn">not set up</span>'}${stale}${S.monitorOnly ? '' : ` <button class="small ghost" ${boxRef(b)} data-act="qbt:autostart" data-confirm="Write ~/bin/qbt-start (if missing, or if it keys on $USER, which is empty under cron) and set the @reboot and */5 crontab entries on ${esc(b.name)}? Other crontab lines are kept; a replaced helper is saved first.">${q.start_helper && q.cron_installed ? 'reapply' : 'set up'}</button>`}</span></div>`;
+  return `<div><span>autostart</span><span>${q.start_helper && q.cron_installed ? 'qbt-start + cron' : q.start_helper ? 'qbt-start present, <span class="warn">no cron</span>' : '<span class="warn">not set up</span>'}${stale}${S.monitorOnly ? '' : ` <button class="small ghost" ${boxRef(b)} data-act="qbt:autostart" data-confirm="Write ~/bin/qbt-start (if missing, or if it keys on $USER, which is empty under cron) and set the @reboot and */5 crontab entries on ${esc(boxLabelOf(b))}? Other crontab lines are kept; a replaced helper is saved first.">${q.start_helper && q.cron_installed ? 'reapply' : 'set up'}</button>`}</span></div>`;
 }
 // binary + autostart rows: shown whenever the client is monitored or at least present on the box.
 function ovAutostartRows(b, q) {
@@ -1214,7 +1386,7 @@ function clientSection(b, c, f, first) {
       <div style="font-size:12px"><b>${c.label} ${esc(q.version || '')}</b> <span class="muted">· ${q.total} torrents · ${q.seeding} seeding · ${q.leeching} leeching · ${q.paused} paused${q.errored ? ` · <span class="bad">${q.errored} error</span>` : ''}${transferNote(q.torrents || [])}${notes}${avail.down ? ` · <span class="warn">not responding${q.error ? ': ' + esc(q.error) : ''}</span>` : ''}</span>${removeFailed}</div>
       <div class="actions">
         ${first ? `<input class="filter" placeholder="filter…" data-filter value="${esc(S.filter)}">` : ''}
-        ${c.key === 'qbt' && !S.monitorOnly ? `<button class="small" ${boxRef(b)} data-act="qbt:pause" title="stop every torrent in qBittorrent" data-confirm="Stop all torrents in qBittorrent on ${esc(b.name)}?">stop all</button>
+        ${c.key === 'qbt' && !S.monitorOnly ? `<button class="small" ${boxRef(b)} data-act="qbt:pause" title="stop every torrent in qBittorrent" data-confirm="Stop all torrents in qBittorrent on ${esc(boxLabelOf(b))}?">stop all</button>
         <button class="small" ${boxRef(b)} data-act="qbt:resume" title="start every torrent, including any stopped on purpose">start all</button>` : ''}
         ${avail.stopped || S.monitorOnly ? '' : `<button class="small" ${boxRef(b)} data-act="tor-add:toggle" data-client="${c.key}">${addOpen ? 'close' : 'add'}</button>`}
       </div>
@@ -1246,7 +1418,7 @@ function rtDiscoveryNote(r, b) {
   if (!list.length) return '';
   return ' · ' + list.map((d) => {
     if (S.monitorOnly) return discState(`${d.label} ${d.on ? 'on' : 'off'}${d.pending ? ' ↻' : ''}`, d.warn, pfmView.rtDiscoveryState(d));
-    return `<button class="disc ${d.warn ? 'warn' : ''}" ${boxRef(b)} data-act="disc:${d.k}" data-client="rtorrent" data-on="${d.on ? '1' : ''}" title="${esc(pfmView.rtDiscoveryHint(d))}"${d.on ? '' : ` data-confirm="Enable ${d.label} for rTorrent on ${esc(b.name)}? It is saved to ~/.rtorrent.rc.custom. Private trackers usually forbid it; torrents from them may be flagged or banned."`}>${d.label} ${d.on ? 'on' : 'off'}${d.pending ? ' ↻' : ''}</button>`;
+    return `<button class="disc ${d.warn ? 'warn' : ''}" ${boxRef(b)} data-act="disc:${d.k}" data-client="rtorrent" data-on="${d.on ? '1' : ''}" title="${esc(pfmView.rtDiscoveryHint(d))}"${d.on ? '' : ` data-confirm="Enable ${d.label} for rTorrent on ${esc(boxLabelOf(b))}? It is saved to ~/.rtorrent.rc.custom. Private trackers usually forbid it; torrents from them may be flagged or banned."`}>${d.label} ${d.on ? 'on' : 'off'}${d.pending ? ' ↻' : ''}</button>`;
   }).join(' · ') + ' · <span class="disc na" title="rTorrent has no local service discovery">LSD n/a</span>';
 }
 
@@ -1305,8 +1477,8 @@ function viewTorrents() {
     for (const c of boxClients(b)) {
       const q = c.st;
       for (const k of Object.keys(sum)) sum[k] += q[k] || 0;
-      if (pfmView.clientAvailability(q).down) notes.push(`<span class="warn">${esc(b.name)} (${c.label}): ${unreachableNote(b, c)}</span>`);
-      for (const t of q.torrents || []) if (!f || torrentMatches(t, f) || b.name.toLowerCase().includes(f) || c.label.toLowerCase().includes(f)) rows.push([b, t]);
+      if (pfmView.clientAvailability(q).down) notes.push(`<span class="warn">${esc(boxLabelOf(b))} (${c.label}): ${unreachableNote(b, c)}</span>`);
+      for (const t of q.torrents || []) if (!f || torrentMatches(t, f) || boxLabelOf(b).toLowerCase().includes(f) || c.label.toLowerCase().includes(f)) rows.push([b, t]);
     }
   }
   // Same order as the per-box tab (active first, busiest first), then by
@@ -1317,7 +1489,7 @@ function viewTorrents() {
     if (ra !== rb) return rb - ra;
     return ba.name.localeCompare(bb.name) || ba.id - bb.id;
   });
-  const shown = pfmView.sortTorrents(rows, S.torSort.all, (r) => r[1], (r) => r[0].name).slice(0, 500);
+  const shown = pfmView.sortTorrents(rows, S.torSort.all, (r) => r[1], (r) => boxLabelOf(r[0])).slice(0, 500);
   const qbtBoxes = boxes.filter((b) => boxClients(b).length).length;
   const allTorrents = (list) => list.flatMap((b) => boxClients(b).flatMap((c) => c.st.torrents || []));
   return `<div class="head"><div><div class="eyebrow">PMSS</div><h1>Torrents</h1></div></div>
@@ -1341,7 +1513,8 @@ function viewTorrents() {
 function boxCell(b, t) {
   const rt = t?.client === 'rtorrent' ? pfmView.rtDiscoveryOn(b.rtorrent) : null;
   const on = rt ? rt.labels : discoveryOn(b.qbt);
-  return `<div class="ellip" title="${esc(b.name)}${on.length ? ' · ' + esc(rt ? rt.title : on.join(', ') + ' enabled') : ''}"><a href="#/box/${b.id}/torrents">${esc(b.name)}</a>${on.length ? ` <span class="warn">(${esc(on.join(' · '))})</span>` : ''}</div>`;
+  const full = boxById(b.id) || b, id = pfmView.boxIdentity(full.user, full.host, full.port);
+  return `<div class="ellip" title="${esc(boxLabelOf(b))}${on.length ? ' · ' + esc(rt ? rt.title : on.join(', ') + ' enabled') : ''}"><a href="#/box/${b.id}/torrents">${esc(b.name)}</a>${on.length ? ` <span class="warn">(${esc(on.join(' · '))})</span>` : ''}${id && id !== b.name ? `<div class="note ellip">${esc(id)}</div>` : ''}</div>`;
 }
 /* ---------- peer discovery (DHT / PeX / LSD) ---------- */
 const DISCOVERY = [['dht', 'DHT'], ['pex', 'PeX'], ['lsd', 'LSD']];
@@ -1373,7 +1546,7 @@ function discoveryNote(q, b) {
   return ' · ' + DISCOVERY.map(([k, l]) => {
     const on = q.discovery[k];
     if (S.monitorOnly) return discState(`${l} ${on ? 'on' : 'off'}`, on, `${l} ${on ? 'enabled' : 'disabled'}`);
-    return `<button class="disc ${on ? 'warn' : ''}" ${boxRef(b)} data-act="disc:${k}" data-on="${on ? '1' : ''}" title="${l} ${on ? 'enabled — click to disable' : 'disabled — click to enable'}"${on ? '' : ` data-confirm="Enable ${l} on ${esc(b.name)}? Private trackers usually forbid it; torrents from them may be flagged or banned."`}>${l} ${on ? 'on' : 'off'}</button>`;
+    return `<button class="disc ${on ? 'warn' : ''}" ${boxRef(b)} data-act="disc:${k}" data-on="${on ? '1' : ''}" title="${l} ${on ? 'enabled — click to disable' : 'disabled — click to enable'}"${on ? '' : ` data-confirm="Enable ${l} on ${esc(boxLabelOf(b))}? Private trackers usually forbid it; torrents from them may be flagged or banned."`}>${l} ${on ? 'on' : 'off'}</button>`;
   }).join(' · ');
 }
 // Toast after an add. qBittorrent 5.2+ reports per-entry counts; older
@@ -1432,9 +1605,7 @@ function torrentButtons(b, t, fleet = false) {
     : !pfmView.clientActionable(b, client) ? ` disabled title="${label} is stopped on purpose on this box (~/.rtorrentDisable); this row is from before it stopped"` : '';
   const h = `data-hash="${esc(t.hash)}" data-box="${b.id}" data-rev="${Number(b.box_rev) || 0}" data-client="${esc(client)}"${off}`;
   const name = esc(t.name);
-  const files = client === 'rtorrent'
-    ? `Remove ${name} from rTorrent AND DELETE its ${fmtBytes(t.size, 1)} of files on ${esc(b.name)}? The box first checks that the path lies inside rTorrent's download directory and refuses otherwise, leaving the torrent in place. If it passes, the torrent is removed and then its files are deleted; should the deletion fail at that point, the torrent is already gone and files may remain. This cannot be undone.`
-    : `Remove ${name} AND DELETE its ${fmtBytes(t.size, 1)} of files on ${esc(b.name)}? This cannot be undone.`;
+  const files = esc(pfmView.deleteFilesConfirmation(client, t.name, fmtBytes(t.size, 1), boxById(b.id) || b));
   // Icons; the hover text names each. A disabled button's own title (in h)
   // comes first and so is the one shown; one that does not apply to the
   // torrent's state is disabled and says why. Pause is rTorrent's alone
@@ -1443,7 +1614,7 @@ function torrentButtons(b, t, fleet = false) {
   // resumes a paused rTorrent torrent.
   const can = pfmView.torrentControls(client, t.kind, t.state);
   const btn = (act, ok, label, why, icon, extra = '') => `<button class="icon" data-act="tor:${act}" ${h}${ok ? '' : ' disabled'} title="${ok ? label : why}" aria-label="${label}"${extra}>${icon}</button>`;
-  return `${btn('start', can.start, client === 'rtorrent' && t.state === 'paused' ? 'resume' : 'start', 'already running', ICON.start)}${can.pause === null || fleet ? '' : btn('pause', can.pause, 'pause (stays open; start resumes it)', 'not running', ICON.pause)}${btn('stop', can.stop, 'stop', 'already stopped', ICON.stop, ` data-confirm="Stop ${name} on ${esc(b.name)}?"`)}<button class="icon" data-act="tor:remove" ${h} title="remove (keeps the files)" aria-label="remove, keeping the files" data-confirm="Remove ${name} from ${label} on ${esc(b.name)}? The downloaded files stay on disk.">${ICON.remove}</button><button class="icon danger" data-act="tor:remove-data" ${h} title="remove and delete the files" aria-label="remove and delete the files" data-confirm="${files}">${ICON.trash}</button>`;
+  return `${btn('start', can.start, client === 'rtorrent' && t.state === 'paused' ? 'resume' : 'start', 'already running', ICON.start)}${can.pause === null || fleet ? '' : btn('pause', can.pause, 'pause (stays open; start resumes it)', 'not running', ICON.pause)}${btn('stop', can.stop, 'stop', 'already stopped', ICON.stop, ` data-confirm="Stop ${name} on ${esc(boxLabelOf(b))}?"`)}<button class="icon" data-act="tor:remove" ${h} title="remove (keeps the files)" aria-label="remove, keeping the files" data-confirm="Remove ${name} from ${label} on ${esc(boxLabelOf(b))}? The downloaded files stay on disk.">${ICON.remove}</button><button class="icon danger" data-act="tor:remove-data" ${h} title="remove and delete the files" aria-label="remove and delete the files" data-confirm="${files}">${ICON.trash}</button>`;
 }
 // Torrent row icons (16-unit grid, drawn in the button's colour).
 const ICON = {
@@ -1453,13 +1624,23 @@ const ICON = {
   remove: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>',
   trash: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M6.2 4.5V2.5h3.6v2M4 4.5l.8 9h6.4l.8-9M6.6 7v4.5M9.4 7v4.5"/></svg>',
 };
+function driverNote(d) {
+  // Only the slow fallbacks get a note: overlay2 and the containerd image
+  // store say nothing bad by themselves.
+  if (d.driver !== 'fuse-overlayfs' && d.driver !== 'vfs') return '';
+  return `<div class="note driver-note">
+    <b>storage driver is ${esc(d.driver)}.</b>
+    It is a supported fallback, so nothing is broken: it FUSE-mounts or copies every image layer, which makes pulls, builds and container starts cost more than on overlay2.
+    See <a href="https://docs.docker.com/engine/storage/drivers/select-storage-driver/" target="_blank" rel="noopener noreferrer">Docker's storage driver documentation</a> for what each driver does.
+  </div>`;
+}
 function tabContainers(b) {
   const d = b.docker;
   if (!d.enabled) return `<div class="empty">docker monitoring is off for this box — enable it under <a href="#/edit/${b.id}">edit</a>.</div>`;
   const list = d.containers || [];
-  return `<div class="table ctr-table" style="overflow:hidden">
+  return `${driverNote(d)}<div class="table ctr-table" style="overflow:hidden">
     <div class="thead-tools">
-      <div style="font-size:12px"><b>rootless docker ${esc(d.version || '')}</b> <span class="muted">· ${d.running} running · ${d.stopped} stopped${d.reachable ? '' : ` · <span class="warn">not responding${d.error ? ': ' + esc(d.error) : ''}</span>`}</span></div>
+      <div style="font-size:12px"><b>rootless docker ${esc(d.version || '')}</b> <span class="muted">${d.driver ? `· ${esc(d.driver)} ` : ''}· ${d.running} running · ${d.stopped} stopped${d.reachable ? '' : ` · <span class="warn">not responding${d.error ? ': ' + esc(d.error) : ''}</span>`}</span></div>
     </div>
     <div style="overflow:auto">
       <div class="trow head"><span>name</span><span>image</span><span>state</span><span>ports</span><span>cpu</span><span>memory</span><span></span></div>
@@ -1741,7 +1922,7 @@ function transferEstimatePanel(c, d) {
   const btn = `<button type="button" class="small" data-act="xfer:estimate" ${E?.busy || d.busy ? 'disabled' : ''}>${E?.busy ? 'measuring…' : E?.result ? 'measure again' : 'estimate size'}</button>`;
   const body = E?.err ? `<div class="bad">${esc(E.err)}</div>`
     : E?.result ? pfmView.estimateLines(E.result, (b) => fmtBytes(b)).map((l) => `<div class="${l.kind}">${esc(l.text)}</div>`).join('')
-    : `<div class="muted">Optional: count the source folder's files and size on ${esc(boxById(c.srcBox)?.name || 'the source')} (at low priority, up to ${20} s) and compare with the destination's free quota.</div>`;
+    : `<div class="muted">Optional: count the source folder's files and size on ${esc(boxById(c.srcBox) ? boxLabelOf(boxById(c.srcBox)) : 'the source')} (at low priority, up to ${20} s) and compare with the destination's free quota.</div>`;
   return `<div class="panel" style="margin:0 0 10px;background:var(--bg)"><div style="display:flex;gap:8px;align-items:center;justify-content:space-between"><span class="tile-label">size check</span>${btn}</div><div style="display:grid;gap:4px;margin-top:6px">${body}</div></div>`;
 }
 // listDirs reads one folder of box (id, rev): the listing is refused (409)
@@ -1811,7 +1992,7 @@ async function transferAction(a, act) {
   if (a === 'xfer:browse') {
     const side = act.dataset.side, b = boxById(side === 'src' ? d.box : Number(d.dst_box));
     if (!b) return;
-    d.picker = { side, box: b.id, boxName: pfmView.boxLabel(b), rev: side === 'src' ? Number(act.dataset.rev) : d.dst_rev, listing: null, busy: false, err: '' };
+    d.picker = { side, box: b.id, boxName: boxLabelOf(b), rev: side === 'src' ? Number(act.dataset.rev) : d.dst_rev, listing: null, busy: false, err: '' };
     await pickerOpen(side === 'src' ? d.src : d.dst_parent);
     return;
   }
@@ -1883,6 +2064,34 @@ function userUrl(b, tail) { return `https://${b.hostname || b.host}/user-${b.use
 function userLinkRow(b, label, tail) {
   const u = esc(userUrl(b, tail));
   return `<div><span>${label}</span><a href="${u}" target="_blank" rel="noopener">${u.replace(/^https:\/\//, '')}</a></div>`;
+}
+/* ----- verification: the listener-only opt-in, with what it risks ----- */
+function verifyLinks(b, card) {
+  const v = pfmView.verifyView(b.verify);
+  const go = `data-go="/box/${b.id}/verification"`;
+  return {
+    blocked: v.blocked ? `<button class="link warn" ${go} title="the dashboard does not connect to this box's WebUI: click to see why and what you can do">WebUI verification blocked by host socket privacy · review</button>` : '',
+    tag: v.tag ? `<button type="button" class="tag verify${v.inUse ? ' inuse' : ''}" ${go} title="${esc(v.tagTitle)}">listener-only${card && !v.inUse ? ' · idle' : ''}</button>` : '',
+  };
+}
+function tabVerification(b) {
+  const v = pfmView.verifyView(b.verify);
+  const state = v.blocked ? '<span class="warn">blocked: the dashboard does not connect to the WebUI on this box</span>'
+    : v.inUse ? '<span class="warn">listener-only in use: who accepted the connection is not verified</span>'
+      : v.mode === 'full' || v.mode === 'listener' ? `<span class="ok">verified${v.mode === 'listener' ? ': the same listening socket of yours before and after connecting' : ''}</span>${v.on ? ' <span class="muted">(listener-only is allowed, and not needed now)</span>' : ''}`
+        : `<span class="muted">no WebUI or rTorrent connection made since the dashboard started${v.on ? ' (listener-only is allowed)' : ''}</span>`;
+  const btn = v.on
+    ? `<button data-act="verify:set" data-on="" data-rev="${Number(b.box_rev) || 0}" title="refuse connections this box gives no way to verify">turn listener-only off</button>`
+    : `<button class="warn" data-act="verify:set" data-on="1" data-rev="${Number(b.box_rev) || 0}" data-confirm="Allow the listener check alone on ${esc(boxLabelOf(b))}? The dashboard will send your WebUI login after checking only who holds the port. A co-tenant who takes the port in the seconds after your client stops could receive it, and with it run commands as your account through the client's settings.">allow listener-only on this box</button>`;
+  return `<div class="grid"><div class="panel verify-page">
+    <div class="tile-label">WebUI connection check</div>
+    <div class="meta"><span>now</span><span>${state}</span></div>
+    <p>Before it sends your WebUI login, the dashboard makes sure the connection reached your own client. Where the box lets your account read its socket tables, it checks the socket that <b>accepted</b> the connection. Where Pulsed Media's socket-table privacy hides them, it checks instead that the <b>same listening socket</b>, owned by your account, held the port just before and just after connecting: nothing else can take the port while it does. ${v.blocked || v.inUse ? 'This box reports neither, or not the listening socket\'s identity, so neither check can run here.' : 'One of the two runs on most boxes.'}</p>
+    <p><b>What listener-only risks.</b> It is for a box that reports who owns the listening socket but not which socket it is: the dashboard then checks the owner, but cannot tell whether the socket changed while connecting. If your qBittorrent or rTorrent stops (a crash, a restart), a co-tenant on the same host who is watching for that moment could take the port in the seconds between the check and the connection, and receive your WebUI username and password. With those they could log into your client and, through its settings (qBittorrent's "run external program"), run commands as your account. It is unlikely, as it needs a hostile co-tenant on this host ready to win that race, but the result would be serious.</p>
+    <p><b>Leaving it off</b> keeps the dashboard from connecting to the WebUI on such a box: no torrent figures or torrent actions from the dashboard for it, and nothing sent that could be caught.</p>
+    <p class="muted">The setting is for this box only and starts off. Moving the box to another host, port or account turns it off. Where the box lets the dashboard read its socket tables again, full verification is used on its own.</p>
+    <div class="actions">${btn}</div>
+  </div></div>`;
 }
 function tabHost(b) {
   const h = b.host_sys;
@@ -2203,7 +2412,7 @@ async function confirmAdd() {
       go(`/box/${A.editId}`);
     } else {
       const b = await api('POST', BASE + '/api/boxes', payload(A.form));
-      toast(`${b.name} added to fleet`, 'ok');
+      toast(`${boxLabelOf(b)} added to fleet`, 'ok');
       await loadState();
       resetAdd();
       go(`/box/${b.id}`);
@@ -2234,19 +2443,28 @@ function viewAlerts() {
     ${done.length ? `<div class="tile-label" style="margin:24px 0 8px">recently resolved (${done.length})</div><div class="alerts">${done.map(row).join('')}</div>` : ''}
   </div>`;
 }
-function boxName(id) { const b = S.boxes.find((x) => x.id === id); return b ? b.name : 'removed box'; }
+// boxName is a box as the cross-box lists name it: name — user@host[:port],
+// so boxes named alike (one name and username on many machines) read apart.
+function boxName(id) { const b = S.boxes.find((x) => x.id === id); return b ? boxLabelOf(b) : 'removed box'; }
 
 /* ----- settings ----- */
+// SETTINGS_TABS: the dialog's sections, in the order its tab list shows them.
+const SETTINGS_TABS = [['general', 'general'], ['alerts', 'polling & alerts'], ['pulsedmedia', 'pulsedmedia'], ['plans', 'plan priorities'], ['pmdb', 'pmdb.fyi'], ['qbittorrent', 'qbittorrent'], ['about', 'about']];
+// viewSettings is the settings dialog: a tab list, the chosen section and a
+// footer whose save sends every touched field (settingsPatch), whichever
+// section it was touched in.
 function viewSettings() {
   const s = S.settingsDraft || S.settings;
   const sel = (name, opts, cur) => `<select data-s="${name}">${opts.map(([v, l]) => `<option value="${v}" ${String(cur) === String(v) ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
-  return `<div class="settings">
-    <h1 style="margin:0 0 6px">Settings</h1>
+  const panels = {
+    general: () => `
     <div class="panel"><div class="tile-label">appearance</div>
       <div class="row"><span>theme</span><div class="seg"><button class="${s.theme !== 'light' ? 'on' : ''}" data-s-seg="theme" data-v="dark">dark</button><button class="${s.theme === 'light' ? 'on' : ''}" data-s-seg="theme" data-v="light">light</button></div></div>
       <div class="row"><span>card size</span><div class="seg">${CARD_SIZES.map(([px, l]) => `<button class="${Number(s.card_min_px) === px ? 'on' : ''}" data-s-seg="card_min_px" data-v="${px}">${l}</button>`).join('')}</div></div>
       <div class="row"><span>default fleet view</span><div class="seg"><button class="${s.fleet_view !== 'table' ? 'on' : ''}" data-s-seg="fleet_view" data-v="cards">cards</button><button class="${s.fleet_view === 'table' ? 'on' : ''}" data-s-seg="fleet_view" data-v="table">table</button></div></div>
     </div>
+`,
+    alerts: () => `
     <div class="panel"><div class="tile-label">polling &amp; alerts</div>
       <label class="row">refresh interval${sel('poll_interval_sec', [[10, '10 s'], [30, '30 s'], [60, '60 s'], [120, '2 min'], [300, '5 min']], s.poll_interval_sec)}</label>
       <label class="row">disk alert threshold${sel('disk_threshold_pct', [[80, '80%'], [90, '90%'], [95, '95%']], s.disk_threshold_pct)}</label>
@@ -2255,35 +2473,65 @@ function viewSettings() {
       <label class="row">renewal warning${sel('renewal_warn_days', [[3, '3 days'], [7, '7 days'], [14, '14 days'], [30, '30 days']], s.renewal_warn_days)}</label>
       <label class="row">directory measurement${sel('du_interval_hours', [[0, 'manual only'], [6, 'every 6 h'], [12, 'every 12 h'], [24, 'daily'], [168, 'weekly']], s.du_interval_hours)}</label>
     </div>
-    <div class="panel"><div class="tile-label">qbittorrent-nox</div>
-      <label class="f">download URL for install / update<input data-s="qbt_download_url" value="${esc(s.qbt_download_url || '')}"></label>
-      <div class="hint">Default is the userdocs static x86_64 build. Installed to ~/bin/qbittorrent-nox, mode 700, after an ELF and --version check.</div>
-    </div>
+`,
+    pulsedmedia: () => `
     <div class="panel"><div class="tile-label">pulsedmedia account</div>
       <label class="row">client area<input data-s="client_area_url" value="${esc(s.client_area_url || '')}"></label>
       ${s.client_area_url ? `<div class="row"><span></span><a href="${esc(safeHref(s.client_area_url))}" target="_blank" rel="noopener">open client area ↗</a></div>` : ''}
       <label class="row">API key<input data-s="pm_api_key" type="password" autocomplete="off" value="${esc(s.pm_api_key || '')}" placeholder="${s.clear_pm_api_key ? 'will be removed on save' : S.settings.has_pm_api_key ? '•••••••• (stored)' : 'paste key'}"></label>
       <div class="hint">Read-only customer API key from the client area (<a href="https://pulsedmedia.com/clients/index.php?m=pmapi" target="_blank" rel="noopener">?m=pmapi ↗</a>). Fills in plan names, prices and renewal dates for boxes whose host or username matches a service. Stored in the local database; leave blank to keep the current key.${S.settings.has_pm_api_key && !s.clear_pm_api_key ? ` <button class="small ghost" data-act="settings:clear-key">remove key</button>` : ''}</div>
     </div>
+`,
+    plans: () => `
     <div class="panel"><div class="tile-label">plan priorities (I/O and CPU)</div>
       <div class="hint">Each Pulsed Media plan has an I/O priority and a CPU priority: a weight on systemd's scale that decides the box's share of the disk or the processor when the host is busy (Archive below 100, Standard from 100, Performance from 500, High from 1000). The customer API does not report them; the public <a href="https://pulsedmedia.com/eternal-vainamoinen.php" target="_blank" rel="noopener">plan page ↗</a> prints them for every plan on sale, so the dashboard reads that page and matches its listings to each box's plan name (the plan typed on the box, else the product the API matched). <b>What leaves this dashboard:</b> one request for that public page, carrying nothing about your account, when you press the button below, and on its own, only while an API key is set, when a box's product is missing from the last read (once per product, automatic reads at least an hour apart). Plans no longer sold are not on the page: type their weights into the box's edit form instead.</div>
       ${viewPlans()}
     </div>
+`,
+    pmdb: () => `
     <div class="panel"><div class="tile-label">pmdb.fyi hardware catalogue</div>
       <label class="check"><input type="checkbox" data-s="pmdb_enabled" ${s.pmdb_enabled ? 'checked' : ''}> submit the hosts my boxes run on to the community hardware catalogue and keep their rows current</label>
       <label class="row">submission identifier<input data-s="pmdb_username" maxlength="64" autocomplete="off" value="${esc(s.pmdb_username || '')}" placeholder="a nickname, reused for every submission"></label>
-      <div class="hint"><a href="https://pmdb.fyi" target="_blank" rel="noopener">pmdb.fyi ↗</a> is a community-run, public table of Pulsed Media host hardware (<a href="https://github.com/schmintendo/pmdb" target="_blank" rel="noopener">source ↗</a>). Submissions need no key, only an identifier: a nickname of your choosing that links your submissions together (a label, not a login; the catalogue's current public API and pages leave it out). Use the same one you use when uploading by hand. Changing it later makes a second contributor entry rather than renaming the old one, so contributor and plan counts can double. <b>What leaves this dashboard when enabled:</b> a request for the public list, now and then the catalogue's plan list and one host's public page, and for each host a submission carrying the identifier, the host's hostname, CPU model, core count, clock, RAM, swap, storage (the last two measured the way yabs.sh does, so they agree with YABS uploads), whether it is a KVM guest, its distribution, kernel and architecture, the plan name of your box on it (only when it matches a plan the catalogue knows) and the number of user accounts on the host. Nothing about your usage, torrents, client or SSH setup is sent; as with any web request, the service sees your IP address and the client name (pmss-fleet-manager). The catalogue keeps one row per host that every contributor's submission replaces: the dashboard sends the fullest row it can and, where it lacks a value, reads the catalogue's current row first and repeats that value, or skips the host when it cannot, so a known value is not erased (best effort: another contributor can post between its read and its write). A host is resubmitted when these facts change, after 30 days, or when the identifier changes; at most 25 submissions every ten minutes. Checked after each box's quarter-hourly inventory and every six hours.</div>
+      <details class="adv"><summary>what pmdb.fyi is and what this sends</summary><div class="hint"><a href="https://pmdb.fyi" target="_blank" rel="noopener">pmdb.fyi ↗</a> is a community-run, public table of Pulsed Media host hardware (<a href="https://github.com/schmintendo/pmdb" target="_blank" rel="noopener">source ↗</a>). Submissions need no key, only an identifier: a nickname of your choosing that links your submissions together (a label, not a login; the catalogue's current public API and pages leave it out). Use the same one you use when uploading by hand. Changing it later makes a second contributor entry rather than renaming the old one, so contributor and plan counts can double. <b>What leaves this dashboard when enabled:</b> a request for the public list, now and then the catalogue's plan list and one host's public page, and for each host a submission carrying the identifier, the host's hostname, CPU model, core count, clock, RAM, swap, storage (the last two measured the way yabs.sh does, so they agree with YABS uploads), whether it is a KVM guest, its distribution, kernel and architecture, the plan name of your box on it (only when it matches a plan the catalogue knows) and the number of user accounts on the host. Nothing about your usage, torrents, client or SSH setup is sent; as with any web request, the service sees your IP address and the client name (pmss-fleet-manager). The catalogue keeps one row per host that every contributor's submission replaces: the dashboard sends the fullest row it can and, where it lacks a value, reads the catalogue's current row first and repeats that value, or skips the host when it cannot, so a known value is not erased (best effort: another contributor can post between its read and its write). A host is resubmitted when these facts change, after 30 days, or when the identifier changes; at most 25 submissions every ten minutes. Checked after each box's quarter-hourly inventory and every six hours.</div></details>
       ${viewPMDB()}
     </div>
-    <div class="form-foot" style="justify-content:flex-start"><button class="primary" data-act="settings:save">save settings</button></div>
+`,
+    qbittorrent: () => `
+    <div class="panel"><div class="tile-label">qbittorrent-nox</div>
+      <label class="row">client down alert${sel('qbt_alert_polls', [[1, 'on the first failed poll'], [2, 'after 2 failed polls in a row']], s.qbt_alert_polls || 1)}</label>
+      <div class="hint">How many polls in a row must find a monitored qBittorrent down (its Web API not answering, or qbittorrent-nox not running) before its alert is raised. Waiting for a second poll lets a single slow answer pass. A WebUI port held by another account is raised at once either way.</div>
+      <label class="f">download URL for install / update<input data-s="qbt_download_url" value="${esc(s.qbt_download_url || '')}"></label>
+      <div class="hint">Default is the userdocs static x86_64 build. Installed to ~/bin/qbittorrent-nox, mode 700, after a sha256 check, an ELF check and a --version check. Any other URL needs a digest to check against: a GitHub release asset has one, otherwise add #sha256=&lt;the build's sha256&gt; to the URL.</div>
+    </div>
+`,
+    about: () => `
     <div class="panel"><div class="tile-label">about &amp; licensing</div>
       <div class="row"><span>version</span><span>${esc(S.version || 'dev')}${S.monitorOnly ? ' · <span class="muted" title="started with -monitor-only: torrent, client, discovery, container, transfer and password actions are refused; monitoring runs as usual">monitor-only</span>' : ''}</span></div>
       <div class="hint">pmss-fleet-manager is free software under the GNU Affero General Public License v3 or later. Because you are using it over a network, you are entitled to its source code.</div>
       <div class="row" style="justify-content:flex-start;gap:16px"><a href="${esc(BASE)}/license" target="_blank" rel="noopener">license ↗</a><a href="${esc(BASE)}/third-party-licenses" target="_blank" rel="noopener">third-party notices ↗</a><a href="${esc(S.sourceUrl || BASE + '/source')}" target="_blank" rel="noopener">source code ↗</a></div>
     </div>
+`,
+  };
+  const tab = panels[S.settingsTab] ? S.settingsTab : 'general';
+  return `<div class="dlg-scrim">
+  <div class="dlg settings-dlg" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="dlg-head"><h2 id="settings-title">Settings</h2><button class="dlg-x" data-act="settings:close" aria-label="close settings" title="close (Esc)">×</button></div>
+    <div class="dlg-body">
+      <div class="dlg-tabs" role="tablist" aria-label="settings sections">${SETTINGS_TABS.map(([k, l]) => `<button role="tab" aria-selected="${k === tab}" class="${k === tab ? 'on' : ''}" data-act="settings:tab" data-stab="${k}">${esc(l)}</button>`).join('')}</div>
+      <div class="dlg-pane" role="tabpanel" data-pane="${tab}"><fieldset class="settings">${panels[tab]()}</fieldset></div>
+    </div>
+    <div class="dlg-foot">${settingsFoot()}</div>
   </div>
-  ${viewServices()}`;
+</div>`;
 }
+// settingsFoot is the dialog's footer, redrawn alone while typing so the
+// field being typed in keeps its caret.
+function settingsFoot() {
+  const dirty = settingsDirty();
+  if (S.settingsSaving) return '<span class="muted">saving…</span><button disabled>cancel</button><button class="primary" disabled>save</button>';
+  return `${dirty ? '<span class="muted">unsaved changes</span>' : ''}<button data-act="settings:close">${dirty ? 'cancel' : 'close'}</button><button class="primary" data-act="settings:save" ${dirty ? '' : 'disabled'}>save</button>`;
+}
+const settingsDirty = () => Object.keys(S.settingsTouched || {}).length > 0;
 // viewPlans shows when the plan page was last read and what it listed,
 // marking the listings the fleet's boxes resolve to.
 function viewPlans() {
@@ -2317,19 +2565,32 @@ function viewPMDB() {
   const status = v.error ? `<span class="bad">${esc(v.error)}</span>` : v.checked_at ? `checked ${fmtAgo(v.checked_at)}` : v.configured ? 'not checked yet' : 'save a submission identifier to start';
   return `<div class="row" style="margin-top:8px"><span class="muted">${status}</span>${v.configured ? '<button class="small ghost" data-act="settings:pmdb-sync">check now</button>' : ''}</div>${rows || (v.configured ? '<div class="hint">No host has reported its inventory yet.</div>' : '')}`;
 }
+// svcSearchText: what the Services search looks through for one service.
+function svcSearchText(sv) {
+  const b = sv.box_id ? boxById(sv.box_id) : null;
+  return [sv.product, sv.group, sv.username, sv.domain, sv.username && sv.domain ? `${sv.username}@${sv.domain}` : '', sv.status, cycleShort(sv.billing_cycle), sv.next_due, b ? boxLabelOf(b) : ''];
+}
 function viewServices() {
   const v = S.services;
-  if (!v?.configured) return '';
+  const head = (sub, actions) => `<div class="head" style="margin-bottom:14px"><div><div class="eyebrow">pulsedmedia.com${v?.client_id ? ` · client ${v.client_id}` : ''}</div><h1 style="margin:0">Services</h1>${sub}</div>${actions}</div>`;
+  if (!v) return `${head('', '')}<div class="empty">loading…</div>`;
+  if (v.failed) return `${head('', '')}<div class="empty"><span class="bad">could not load the services: ${esc(v.error)}</span> <button class="small" data-act="svc:reload">retry</button></div>`;
+  if (!v.configured) return `${head('', '')}<div class="empty">Set your Pulsed Media API key under <a href="#/settings">settings</a> to list your services here.</div>`;
   const status = v.error ? `<span class="bad">${esc(v.error)}</span>` : v.synced_at ? `synced ${fmtAgo(v.synced_at)}${v.generated_at ? ` · feed generated ${fmtAgo(v.generated_at)}` : ''}` : 'not synced yet';
-  // The status toggles only choose the rows listed: the monthly cost is the server's, over every current service.
-  const { statuses, shown } = pfmView.serviceStatusFilter(v.services, S.svcHidden);
-  const count = shown.length === v.services.length ? `${v.services.length}` : `${shown.length} of ${v.services.length}`;
+  // The choices only pick the rows listed: the monthly cost is the server's, over every current service.
+  const F = pfmView.serviceFilter(v.services, S.svcQ, S.svcStatus, S.svcBox, svcSearchText, (sv) => !!(sv.box_id && boxById(sv.box_id)));
+  const count = F.filtered ? `showing ${F.shown.length} of ${v.services.length} · <button class="link" data-act="svc:clear">clear</button>` : `${v.services.length} services`;
+  const bar = v.services.length ? `<div class="fleet-filter svc-filter">
+      <input class="filter" type="search" placeholder="search product, login, status, box…" aria-label="search services" data-svcq value="${esc(S.svcQ)}">
+      ${pfmView.serviceFilterControls(F, S.svcStatus, S.svcBox)}
+      <span class="muted">${count}</span>
+    </div>` : '';
   return `<div class="svc">
-    <div class="head" style="margin:24px 0 10px"><div><div class="eyebrow">pulsedmedia.com${v.client_id ? ` · client ${v.client_id}` : ''}</div><h2 style="margin:0">Services</h2><div class="hint" style="margin-top:4px">${status}</div></div>
-      <div class="actions">${pfmView.serviceStatusToggles(statuses)}<span class="muted" style="font-size:12px">${count} services${v.currency ? ` · ${fmtMoney(v.monthly_cost, v.currency)}/mo` : ''}</span><button data-act="svc:sync">sync now</button></div></div>
-    ${!v.services.length ? '<div class="empty">no services on this account</div>' : !shown.length ? '<div class="empty">every service has a hidden status</div>' : `<div class="table svc-table">
+    ${head(`<div class="hint" style="margin-top:4px">${status}${v.currency ? ` · ${fmtMoney(v.monthly_cost, v.currency)}/mo` : ''}</div>`, '<div class="actions"><button data-act="svc:sync">sync now</button></div>')}
+    ${bar}
+    ${!v.services.length ? '<div class="empty">no services on this account</div>' : !F.shown.length ? '<div class="empty">no service matches — <button class="link" data-act="svc:clear">clear the filter</button></div>' : `<div class="table svc-table">
       <div class="trow head"><span>product</span><span>login</span><span>price</span><span>per month</span><span>next due</span><span>status</span><span>box</span></div>
-      ${shown.map((sv) => { const b = sv.box_id ? boxById(sv.box_id) : null; const d = daysUntil(sv.next_due); return `
+      ${F.shown.map((sv) => { const b = sv.box_id ? boxById(sv.box_id) : null; const d = daysUntil(sv.next_due); return `
       <div class="trow">
         <div class="ellip"><div class="ellip" title="${esc(sv.product)}">${esc(sv.product)}</div><div class="sub">${esc(sv.group || '')}${sv.registered ? ` · since ${esc(sv.registered)}` : ''}</div></div>
         <div class="ellip"><div class="ellip">${esc(sv.username || '—')}@${esc(sv.domain)}</div><div class="sub">${sv.login_url ? `<a href="${esc(safeHref(sv.login_url))}" target="_blank" rel="noopener">web ui ↗</a>` : ''}${sv.permanent_address ? ` <a href="${esc(safeHref(sv.permanent_address))}" target="_blank" rel="noopener">permanent ↗</a>` : ''}</div></div>
@@ -2337,7 +2598,7 @@ function viewServices() {
         <span class="num">${sv.monthly ? fmtMoney(sv.monthly, sv.currency) : '—'}</span>
         <span class="${d !== null && d <= (S.settings.renewal_warn_days || 7) ? 'warn' : ''}">${sv.next_due ? `${esc(sv.next_due)} <span class="muted">· ${d < 0 ? 'overdue' : d + 'd'}</span>` : '—'}</span>
         <span class="${sv.status === 'Active' ? 'ok' : 'warn'}">${esc(sv.status)}</span>
-        <span>${b ? `<a href="#/box/${b.id}" title="matched by ${esc(sv.matched_by || '')}">${esc(b.name)}</a>` : sv.username ? `<button class="small" data-act="svc:add" data-id="${sv.id}">+ add box</button>` : '<span class="muted">—</span>'}</span>
+        <span>${b ? `<a href="#/box/${b.id}" title="matched by ${esc(sv.matched_by || '')}">${esc(boxLabelOf(b))}</a>` : sv.username ? `<button class="small" data-act="svc:add" data-id="${sv.id}">+ add box</button>` : '<span class="muted">—</span>'}</span>
       </div>`; }).join('')}
     </div>`}
   </div>`;
@@ -2362,6 +2623,14 @@ function afterRender() {
   }
 }
 document.addEventListener('click', async (e) => {
+  const navEl = e.target.closest('[data-nav]');
+  if (navEl) {
+    S.navCollapsed = !S.navCollapsed;
+    saveNavCollapsed();
+    applyNav();
+    focusNav(true);
+    return;
+  }
   const goEl = e.target.closest('[data-go]');
   if (goEl && !e.target.closest('[data-act]')) { e.preventDefault(); go(goEl.dataset.go); return; }
   const cs = e.target.closest('[data-cardsize]');
@@ -2379,17 +2648,20 @@ document.addEventListener('click', async (e) => {
   if (tab) {
     S.tab = tab.dataset.tab; S.filter = ''; S.torAdd = null; S.logView = null; S.logOpen = new Set();
     history.replaceState(null, '', `#/box/${S.selId}/${S.tab}`);
+    S.lastHash = `box/${S.selId}/${S.tab}`; // the settings dialog returns here
     if (S.tab === 'logs') rescanLogsIfStale();
     if (S.tab === 'transfers') void loadTransfers();
     if (S.tab === 'history') void loadHistory(S.selId);
     render();
     return;
   }
+  if (e.target.classList?.contains('dlg-scrim')) { closeSettings(); return; }
   const seg = e.target.closest('[data-s-seg]');
+  if (seg && S.settingsSaving) return;
   if (seg) {
     S.settingsDraft[seg.dataset.sSeg] = seg.dataset.v; S.settingsTouched[seg.dataset.sSeg] = true;
     if (seg.dataset.sSeg === 'theme') { applyTheme(seg.dataset.v); }
-    render(); return;
+    renderSettings(); return;
   }
   const act = e.target.closest('[data-act]');
   if (!act) return;
@@ -2444,10 +2716,12 @@ async function passwordAction(a, act) {
   }
   else if (a === 'pw:submit') {
     const b = boxById(d.box);
-    d.err = pfmView.passwordFormError(d);
+    // The box went away (removed in another tab) while the form was open:
+    // say so before any confirmation or request (fred on #227).
+    d.err = b ? pfmView.passwordFormError(d) : 'this box is no longer in the fleet; nothing was sent';
     if (d.err) { render(); return; }
     const places = ['account', 'web', 'qbt'].filter((k) => d.t[k]).map((k) => ({ account: 'the Linux account', web: 'the web panel', qbt: 'the qBittorrent WebUI' })[k]).join(', ');
-    if (!confirm(`Change the password of ${b?.user} on ${b?.name} for ${places}? Make sure the new password is saved somewhere first: it is not shown again.`)) return;
+    if (!confirm(`Change the password on ${boxLabelOf(b)} for ${places}? Make sure the new password is saved somewhere first: it is not shown again.`)) return;
     d.busy = true; d.result = null;
     render();
     try {
@@ -2553,22 +2827,58 @@ async function alertsAction(a, act) {
   else if (a === 'alert:dismiss') { act.disabled = true; await api('DELETE', `${BASE}/api/alerts/${act.dataset.id}`); await loadAlerts(); }
   else if (a === 'alerts:clear-resolved') { await api('POST', BASE + '/api/alerts/clear-resolved'); toast('resolved alerts cleared', 'ok'); await loadAlerts(); }
 }
-async function settingsAction(a) {
-  if (a === 'settings:save') {
-    // Only the fields touched in this tab go up (plus the API-key
-    // operation): the server merges them onto its current settings, so a
-    // save here cannot revert a change another tab made meanwhile, even one
-    // whose settings event has not reached this tab yet.
-    const d = settingsPatch(S.settingsDraft, S.settingsTouched);
-    const keyChanged = !!(d.pm_api_key || d.clear_pm_api_key);
-    const pmdbChanged = 'pmdb_enabled' in d || 'pmdb_username' in d;
-    const saved = await api('PUT', BASE + '/api/settings', d);
-    stateSeq++; // a state load started before the save must not put the old values back
-    S.settings = saved; S.settingsDraft = settingsDraftOf(S.settings); S.settingsTouched = {}; applyTheme(S.settings.theme); S.fleetViewTouched = false; S.fleetView = S.settings.fleet_view; toast('settings saved', 'ok'); render();
-    if (keyChanged) { S.services = null; servicesSeq++; setTimeout(loadServices, 1500); }
-    if (pmdbChanged) void loadPMDB(); // the first check runs a few seconds later and announces itself with a pmdb event
+// SETTINGS_SAVE_MS bounds a settings save, so the dialog's save lock cannot
+// outlive a request that never answers.
+const SETTINGS_SAVE_MS = 20000;
+// rereadAfterUnknownSave reads the settings again after a save whose outcome
+// is unknown, and says whether that worked.
+async function rereadAfterUnknownSave() {
+  const ok = await loadState();
+  toast(ok ? 'settings read again: check them, then save again if needed' : 'could not read the settings again: reload the page before saving again', ok ? 'warn' : 'bad');
+  if (S.settingsOpen) renderSettings();
+}
+// saveSettings sends the touched fields and adopts the answer as the draft.
+async function saveSettings() {
+  // Only the fields touched in this tab go up (plus the API-key
+  // operation): the server merges them onto its current settings, so a
+  // save here cannot revert a change another tab made meanwhile, even one
+  // whose settings event has not reached this tab yet.
+  const d = settingsPatch(S.settingsDraft, S.settingsTouched);
+  const keyChanged = !!(d.pm_api_key || d.clear_pm_api_key);
+  const pmdbChanged = 'pmdb_enabled' in d || 'pmdb_username' in d;
+  let saved;
+  try {
+    saved = await api('PUT', BASE + '/api/settings', d, SETTINGS_SAVE_MS);
+  } catch (err) {
+    if (err?.name !== 'TimeoutError') throw err;
+    saved = null;
   }
-  else if (a === 'settings:clear-key') { S.settingsDraft.clear_pm_api_key = true; S.settingsDraft.pm_api_key = ''; S.settingsTouched.clear_pm_api_key = true; render(); }
+  if (!saved || typeof saved !== 'object') {
+    // No answer, or no body: the save may or may not have landed. The
+    // draft and its touched fields stay; the saved settings are read again
+    // outside the save lock (that read may stall too), and its own toast
+    // says whether it worked (fred and Codex on #232).
+    void rereadAfterUnknownSave();
+    throw new Error(`the save got no complete answer in ${SETTINGS_SAVE_MS / 1000} s and may or may not have been applied; reading the saved settings again`);
+  }
+  stateSeq++; // a state load started before the save must not put the old values back
+  S.settings = saved; S.settingsDraft = settingsDraftOf(S.settings); S.settingsTouched = {}; applyTheme(S.settings.theme); S.fleetViewTouched = false; S.fleetView = S.settings.fleet_view; toast('settings saved', 'ok'); render(); renderSettings();
+  if (keyChanged) { S.services = null; servicesSeq++; setTimeout(loadServices, 1500); }
+  if (pmdbChanged) void loadPMDB(); // the first check runs a few seconds later and announces itself with a pmdb event
+}
+async function settingsAction(a, act) {
+  if (a === 'settings:save') {
+    // The dialog is locked while the save is in flight: no edits that the
+    // answer would overwrite, no second save, no closing on a draft that is
+    // still being committed. A failure keeps the draft (fred on #232).
+    if (S.settingsSaving) return;
+    S.settingsSaving = true; renderSettings();
+    try { await saveSettings(); } finally { S.settingsSaving = false; renderSettings(); }
+  }
+  else if (a === 'settings:clear-key') { S.settingsDraft.clear_pm_api_key = true; S.settingsDraft.pm_api_key = ''; S.settingsTouched.clear_pm_api_key = true; renderSettings(); }
+  else if (a === 'settings:open') openSettings();
+  else if (a === 'settings:close') closeSettings();
+  else if (a === 'settings:tab') { S.settingsTab = act.dataset.stab; renderSettings(); $('.dlg-tabs .on')?.focus(); }
   else if (a === 'settings:plans-sync') {
     toast('reading the plan page…');
     let v;
@@ -2576,9 +2886,9 @@ async function settingsAction(a) {
     plansSeq++; S.plans = v;
     await loadState(); // the boxes' tiers follow the fresh read
     if (S.view === 'box' && S.selId) await loadDetail(S.selId);
-    toast(`plan page read: ${v.plans.length} listings`, 'ok'); render();
+    toast(`plan page read: ${v.plans.length} listings`, 'ok'); render(); renderSettings();
   }
-  else if (a === 'settings:pmdb-sync') { toast('checking pmdb.fyi…'); const v = await api('POST', BASE + '/api/pmdb/sync'); pmdbSeq++; S.pmdb = v; toast(v.error ? v.error : `checked ${v.hosts.length} hosts`, v.error ? 'bad' : 'ok'); render(); }
+  else if (a === 'settings:pmdb-sync') { toast('checking pmdb.fyi…'); const v = await api('POST', BASE + '/api/pmdb/sync'); pmdbSeq++; S.pmdb = v; toast(v.error ? v.error : `checked ${v.hosts.length} hosts`, v.error ? 'bad' : 'ok'); renderSettings(); }
 }
 // settingsPatch is the settings save body: the touched fields, numbers as
 // numbers, the API key only when typed and the clear flag only when set
@@ -2586,7 +2896,7 @@ async function settingsAction(a) {
 function settingsPatch(draft, touched) {
   const d = {};
   for (const k of Object.keys(touched)) if (k in draft) d[k] = draft[k];
-  for (const k of ['poll_interval_sec', 'disk_threshold_pct', 'traffic_threshold_pct', 'renewal_warn_days', 'du_interval_hours', 'card_min_px', 'iowait_slow_pct']) if (k in d) d[k] = Number(d[k]);
+  for (const k of ['poll_interval_sec', 'disk_threshold_pct', 'traffic_threshold_pct', 'renewal_warn_days', 'du_interval_hours', 'card_min_px', 'iowait_slow_pct', 'qbt_alert_polls']) if (k in d) d[k] = Number(d[k]);
   if (draft.pm_api_key) { d.pm_api_key = draft.pm_api_key; delete d.clear_pm_api_key; }
   else { delete d.pm_api_key; if (draft.clear_pm_api_key) d.clear_pm_api_key = true; else delete d.clear_pm_api_key; }
   if ('pmdb_enabled' in d) d.pmdb_enabled = !!d.pmdb_enabled;
@@ -2594,7 +2904,8 @@ function settingsPatch(draft, touched) {
 }
 async function servicesAction(a, act) {
   if (a === 'svc:sync') { act.disabled = true; toast('syncing services from pulsedmedia.com…'); const synced = await api('POST', BASE + '/api/services/sync'); servicesSeq++; S.services = synced; await loadState(); toast(`synced ${S.services.services.length} services`, 'ok'); render(); }
-  else if (a === 'svc:status') { S.svcHidden = pfmView.toggleServiceStatus(S.svcHidden, act.dataset.status); saveSvcHidden(); render(); }
+  else if (a === 'svc:reload') { S.services = null; render(); await loadServices(); }
+  else if (a === 'svc:clear') { S.svcQ = ''; S.svcStatus = ''; S.svcBox = ''; saveSvcFilter(); render(); }
   else if (a === 'svc:add') {
     const sv = (S.services?.services || []).find((x) => String(x.id) === act.dataset.id);
     if (!sv) return;
@@ -2627,12 +2938,15 @@ async function runAction(a, act) {
   else if (a === 'app:watch') await appWatchAction(act);
   else if (a.startsWith('log:')) await logAction(a, act);
   else if (a.startsWith('xfer:')) await transferAction(a, act);
+  else if (a === 'fleet:status') { S.fleetStatus = S.fleetStatus === act.dataset.status ? '' : act.dataset.status; render(); }
+  else if (a === 'fleet:clear') { S.fleetQ = ''; S.fleetStatus = ''; render(); }
   else if (a === 'cmp:days') await loadCompare(Number(act.dataset.days) === 30 ? 30 : 7);
   else if (a === 'cmp:sort') { const k = act.dataset.key, c = S.cmp.sort; S.cmp.sort = { key: k, dir: c.key === k ? (c.dir === 'desc' ? 'asc' : 'desc') : (CMP_ASC.has(k) ? 'asc' : 'desc') }; render(); }
+  else if (a === 'verify:set') { act.disabled = true; const on = !!act.dataset.on; await api('POST', `${BASE}/api/boxes/${S.selId}/verification?rev=${encodeURIComponent(act.dataset.rev || '')}`, { listener_only: on }); toast(on ? 'listener-only allowed on this box' : 'listener-only turned off: connections this box gives no way to verify are refused', on ? 'warn' : 'ok'); await loadDetail(S.selId); }
   else if (a === 'hist:days') await loadHistory(S.selId, Number(act.dataset.days) === 30 ? 30 : 7);
   else if (a.startsWith('pw:')) await passwordAction(a, act);
   else if (a === 'ack' || a === 'ack-all' || a === 'alert:dismiss' || a === 'alerts:clear-resolved') await alertsAction(a, act);
-  else if (a.startsWith('settings:')) await settingsAction(a);
+  else if (a.startsWith('settings:')) await settingsAction(a, act);
   else if (a.startsWith('svc:')) await servicesAction(a, act);
   else if (a.startsWith('add:') || a === 'edit:save') await wizardAction(a);
 }
@@ -2644,6 +2958,8 @@ document.addEventListener('toggle', (e) => {
   if (d) { if (d.open) S.logOpen.add(d.dataset.logdir); else S.logOpen.delete(d.dataset.logdir); }
 }, true);
 document.addEventListener('change', (e) => {
+  const sf = e.target.closest('[data-svcf]');
+  if (sf) { if (sf.dataset.svcf === 'status') S.svcStatus = sf.value; else S.svcBox = sf.value; saveSvcFilter(); render(); return; }
   const fi = e.target.closest('[data-ta-files]');
   if (fi && S.torAdd) { S.torAdd.files = [...fi.files]; render(); }
 });
@@ -2691,19 +3007,39 @@ document.addEventListener('input', (e) => {
     return;
   }
   const s = e.target.closest('[data-s]');
-  if (s && S.settingsDraft) {
+  if (s && S.settingsDraft && !S.settingsSaving) {
     S.settingsDraft[s.dataset.s] = s.type === 'checkbox' ? s.checked : s.value; S.settingsTouched[s.dataset.s] = true;
     if (s.dataset.s === 'pm_api_key' && s.value) S.settingsDraft.clear_pm_api_key = false; // a key typed after "remove" replaces instead
+    const foot = $('.dlg-foot');
+    if (foot) foot.innerHTML = settingsFoot(); // the footer only: the field keeps its caret
     return;
   }
-  const fl = e.target.closest('[data-filter]');
-  if (fl) {
-    S.filter = fl.value;
-    const pos = fl.selectionStart;
-    render();
-    const nf = $('[data-filter]');
-    if (nf) { nf.focus(); nf.setSelectionRange(pos, pos); }
-  }
+  // Search boxes: renderMain keeps their caret; mid-composition, render()
+  // holds the main view back until compositionend.
+  if (e.target.closest('[data-fleetq]')) { S.fleetQ = e.target.value; render(); return; }
+  if (e.target.closest('[data-svcq]')) { S.svcQ = e.target.value; render(); return; }
+  if (e.target.closest('[data-filter]')) { S.filter = e.target.value; render(); }
+});
+const searchBox = (el) => el?.closest?.('[data-fleetq], [data-svcq], [data-filter]');
+document.addEventListener('compositionstart', (e) => { if (searchBox(e.target)) composing = true; });
+document.addEventListener('compositionend', (e) => {
+  if (!composing) return;
+  composing = false;
+  const el = searchBox(e.target);
+  if (el) { if ('fleetq' in el.dataset) S.fleetQ = el.value; else if ('svcq' in el.dataset) S.svcQ = el.value; else S.filter = el.value; }
+  render();
+});
+// While the settings dialog is open, Escape closes it and Tab cycles inside it.
+document.addEventListener('keydown', (e) => {
+  if (!S.settingsOpen) return;
+  if (e.key === 'Escape') { e.preventDefault(); closeSettings(); return; }
+  if (e.key !== 'Tab') return;
+  const items = [...document.querySelectorAll('#dlg button, #dlg input, #dlg select, #dlg a[href], #dlg summary')].filter((el) => el.offsetParent !== null && !el.matches(':disabled'));
+  if (!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  if (!$('#dlg').contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+  else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 });
 window.addEventListener('hashchange', route);
 
