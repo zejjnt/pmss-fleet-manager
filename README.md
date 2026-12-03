@@ -296,6 +296,66 @@ Flags, or the matching environment variables `PMSS_LISTEN`, `PMSS_DATA`,
 | `-previous-secret-file` | none | when changing or removing the secret: file holding the one the credentials are encrypted with now, or set `PMSS_SECRET_PREVIOUS`; for one start |
 | `-forget-encrypted-credentials` | off | after losing the secret: remove every stored credential that does not decrypt, then start |
 
+### TUI
+
+![Terminal fleet view: five boxes with status, disk, traffic, iowait, CPU/RAM, rates and alerts](/AlteredParadox/pmss-fleet-manager/raw/main/docs/screenshot-tui.png)
+
+`pmss-fleet-manager tui` draws the fleet in the terminal. It is a **read-only
+client of the running dashboard's own API**: the same numbers as the web page,
+no second poller, and nothing new that holds the boxes' credentials.
+
+```
+./pmss-fleet-manager -data ~/.config/pmss-fleet-manager &   # the dashboard
+./pmss-fleet-manager tui                                   # 127.0.0.1:8080
+./pmss-fleet-manager tui -api https://nas:8080 -auth-file ~/.config/pmss-fleet-manager/api-auth
+./pmss-fleet-manager tui -once                             # one screen, no terminal
+./pmss-fleet-manager tui -json                             # the fleet, for a script
+./pmss-fleet-manager tui -json -box luonto                 # one box's detail
+```
+
+`j`/`k` or the arrows move, `enter` opens a box, `b` goes back, `r` refreshes,
+`?` shows the keys, `q` quits. `-once` prints the same table as plain text and
+exits, which is what a cron job, a `| grep` or a test wants; it is implied when
+stdout is not a terminal. `-refresh` sets the poll interval (5s by default),
+`-api` and `-auth`/`-auth-file` point it at another instance.
+
+The table never drops the box name, its status or its alert count: those are
+what the screen is for, and a narrow terminal loses the rates and the torrent
+count first. The detail page reads `GET /api/boxes/{id}` for the same box, so
+it shows what the dashboard has, including the plan, the traffic window and the
+last error.
+
+`-json` prints the structures the screen is built from (`fleet` and `alerts`,
+or `box` when `-box` names one by name or id) and exits. It is the third face
+of the same read-only client: no terminal codes, no writes, and
+`encoding/json` escapes C0 (ESC, tab, CR). C1, DEL and the bidi overrides come
+through as the API sent them, so a program that prints the document to a
+terminal should strip or escape those first. An agent gets the fields the web
+page has without a `curl` next to the binary. A box document carries that
+box's alerts, not the fleet's, and a failed alert read is reported as
+`alerts_error` rather than an empty list, which is also how a caller should
+check `alerts`, since `null` and `[]` both appear. A box the dashboard has not
+polled yet has no state of its own; the document then carries the fleet row, so
+`id`, `name` and `status` (`pending`) still say which box was asked for. A
+document that printed exits 0 even then, so a caller can read the field
+instead of treating the answer as lost; `-once` has no such field and exits 3
+for the same condition.
+
+Two limits of `-box` are worth knowing. The fleet-wide alert list stops at 200
+rows, so a box document can miss alerts past that cap, and `alerts_error` is
+the only sign of a failed read. A name that matches more than one box resolves
+to the first one listed, and a name that is all digits shadows the box with that
+id, since `-box` tries names before ids and no value forces the id lookup.
+
+A login is only sent over `https://`, or to `127.0.0.1` / `localhost`: over
+cleartext to another machine the password is on the wire, so the client refuses
+that combination rather than warn. The dashboard binds loopback by default, so
+the usual setup needs no login at all. Redirects are refused: a proxy that
+answers 3xx is an error, not a hop that would repeat the login elsewhere.
+
+It is not a way to run the dashboard without it: the poller, the store and the
+SSH credentials stay on the server side, in one place.
+
 ### Encrypting stored credentials
 
 Box SSH passwords, qBittorrent WebUI passwords and the Pulsed Media API key
@@ -1500,7 +1560,7 @@ every PR and `make license-headers` stamps any new file.
 
 ## Status
 
-1.26.0 is the current release. The code was written against five real Pulsed
+1.27.1 is the current release. The code was written against five real Pulsed
 Media boxes (KVM, Dragon-R, Mesitorvi N100, M1000) running PMSS with
 qBittorrent 5.2.x and 5.3.x and reviewed as described under *Security and hardening*.
 Other setups should work but have not been tried. Issues and pull requests
@@ -1511,6 +1571,47 @@ checksums, and a matching container image on GHCR.
 
 Newest first; each release's full notes are on the
 [releases page](https://github.com/AlteredParadox/pmss-fleet-manager/releases).
+
+**1.27.1**
+
+- Dependency updates only: modernc.org/sqlite 1.63.0 (#239, with the
+  third-party notices regenerated to match), cross-spawn 7.1.2 for the
+  frontend lint tooling (#243), and the workflows' sonarqube-scan-action
+  8.5.1 (#240). No new features. SQLite 1.63.0's own changes (a
+  connection's mutex mode, zero-length BLOBs) do not reach the dashboard,
+  which uses it through `database/sql` with one connection and has no BLOB
+  columns.
+
+**1.27.0**
+
+- **New: `pmss-fleet-manager tui`, the fleet in a terminal** (#241, by
+  vasilvestre). A read-only client of the running dashboard's own API
+  (`/api/state`, `/api/alerts`, `/api/boxes/{id}`): the same numbers as
+  the web page, no second poller, and no box credentials held a second
+  time. It has no write path: no actions, no acknowledgements. The fleet
+  table keeps the box name, status and alert count at any width and drops
+  rates and the torrent count first; `enter` opens a box's detail page
+  (disk, traffic window, CPU/RAM, host load and iowait, clients,
+  containers, watched apps, plan, last error). On the detail page an
+  unmeasured CPU, iowait, rate or torrent count reads as unknown rather
+  than zero, and a failed refresh keeps the last good fleet with its age. See *TUI* above.
+- **`tui -once`, `-json` and `-box`, for scripts and agents** (#241, by
+  vasilvestre). `-once` prints the table as plain text and exits (implied
+  when stdout is not a terminal). `-json` prints the decoded fleet and
+  alerts, and `-json -box <name or id>` one box with only its alerts; a
+  failed alert read is the field `alerts_error`, not an empty list. Exit
+  codes: 0 printed, 1 nothing could be fetched, 2 bad usage, 3 `-once`
+  printed the table but not the alerts.
+- **The TUI's login stays on TLS.** `-auth`/`-auth-file` are only sent
+  over `https://` or to loopback, credentials in the `-api` URL are
+  refused, and redirects are not followed. Remote text (box names, alert
+  titles, errors, the HTTP status line) is stripped of terminal control
+  characters before it is printed; `-json` escapes C0 only, so a program
+  that prints the document to a terminal should strip C1 and DEL itself.
+- **Detail page follow-ups** (#242): an empty iowait window shows `-`
+  rather than `0.0%`, a running qBittorrent whose WebUI did not answer
+  shows "not responding" rather than a zero torrent count, and the host
+  and apps lines say why a box has no data.
 
 **1.26.0**
 
